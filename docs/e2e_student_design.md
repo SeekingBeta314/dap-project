@@ -4,7 +4,10 @@ Status: approved and built 2026-11-23 (`dap/e2e_student.py`,
 `scripts/train_e2e_student.py`, `tests/test_e2e_student.py`); three runs
 made and the selected round checked on validation seeds 100–299 (sections
 5b–5e). Its failures are broken down in section 5f. Section 7 proposes the
-next runs (2026-11-30, not yet approved). Labels as in `docs/setup.md`:
+next runs (2026-11-30). The user chose one combined run instead
+(2026-12-01, sections 7e–7g); its selected round scored 72% on seeds
+100–299 against 37% for `dagger_a1` and 67% for the published student on
+the same seeds (section 7h). Labels as in `docs/setup.md`:
 - **V:** verified in the paper or code.
 - **E:** measured here.
 - **Ours:** our choice.
@@ -742,6 +745,300 @@ error on its training data was 0.077, against 0.165 on its own new states
 4. **Should we model camera calibration error?** It needs a sourced
    magnitude first. Today the camera is placed exactly, and both students
    rely on that exact view.
+
+### 7e. E2a as built: spatial-softmax keypoints, no shift (`dagger_e2a`)
+
+Chosen by the user on 2026-12-01 as the first change, with the random
+shift set to the published student's. It changed two things at once
+against `dagger_a1`: the encoder and the shift. **The user stopped this
+run on purpose after round 2** (2026-12-01, about 02:25) and replaced the
+plan of separate runs with one combined run (section 7g). It was not a
+crash. Its partial rounds are below. An agent misread the stop as a crash
+and relaunched it; the relaunch was stopped on the user's instruction
+before finishing round 0 (`results/student/dagger_e2a_relaunch`, a
+`config.json` only).
+
+**Network** (`SpatialSoftmaxNet`, `--arch spatial`):
+- The stack's four convs and ReLUs, with conv 3 and 4 at stride 1 instead
+  of 2 (Ours). The maps stay at a quarter of the image, 30×53 at 212×120:
+  the grid of the published student's heatmap (`dap/student_spatial.py`,
+  **V** in code). No pooling, since "locational information is important
+  for control" (Levine et al. 2016, section 5.1, **V**).
+- Each of the 64 channels is a keypoint (Ours; Levine et al. use 32 maps
+  and robomimic's default is 32, **V**):
+  - a softmax over the channel's map, with no temperature, as in Levine et
+    al. section 5.1 (**V**). robomimic's default temperature is a fixed
+    1.0, the same thing (**V**, `SpatialSoftmax` in
+    `robomimic/models/base_nets.py`);
+  - the expected image position, x and y on robomimic's grid from −1 to 1
+    (**V**, same code);
+  - the expected depth / z_far in each of the 3 frames, read from that
+    frame pooled to the same grid by its nearest return per 4×4 block,
+    0 where the block has no return (Ours). Keypoint positions alone carry
+    no distance; the nearest-return pooling follows the published
+    student's 2×2 `pack_depth` (**V** in code).
+- 64 × (2 + 3) = 320 image features, then the normalized proprio and the
+  stack's MLP 256-256 to 7 tanh outputs, and the same pose head (MLP 256 to
+  the 15 targets, training only, weight 1.0).
+- **Size and speed** (**E**, M3 Pro): 252k deployed parameters (the stack:
+  2.01M), 346k with the pose head. One action takes 1.8 ms on one CPU
+  thread (the stack: 1.4 ms). A training step on MPS runs at 1,860
+  samples/s against the stack's 2,910 (synthetic batches of 256,
+  channels-last), so a run should take about 35 min longer.
+- **Checks** (`tests/test_e2e_student.py`): shapes, keypoints within
+  [−1, 1], expected depths within the frame's range, a keypoint that lands
+  on the spot its channel responds to, the fit, and save/load. The stack
+  and GRU checkpoints act bit-identically after the encoder was split
+  into `_make_cnn` and `image_features` (checked on `dagger_a1` round 15
+  and `dagger_g1` round 5).
+
+**Shift:** none (`--shift 0 0`). The published spatial student "retains
+the image coordinates by dispensing with random shifts" and was fitted with
+`--shift 0` (its training README, **V**). A shift would also move every
+keypoint by up to ±10 px, the absolute location this encoder is meant to
+keep.
+
+**An earlier, unrecorded E1 attempt.** `results/student/dagger_a1_noshift`
+(started 2026-11-30 19:07, the `dagger_a1` setup with `--shift 0 0`) died
+in round 4 when `scripts/train_student.py` disappeared from the working
+tree, apparently during a branch switch. Its first rounds (validation
+seeds 0–99, **E**):
+
+| Round | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| No shift: success / gap / fit | 0 / – / 0.028 | 2 / 0.389 / 0.058 | 4 / 0.325 / 0.055 | 5 / 0.272 / 0.050 |
+| `dagger_a1`: success / gap / fit | 0 / – / 0.033 | 1 / 0.338 / 0.093 | 5 / 0.289 / 0.104 | 19 / 0.215 / 0.102 |
+
+Without the shift the fit error halved but the error on the student's own
+new states rose: early signs of overfitting, from one seed of three rounds.
+Watch the gap-to-fit ratio in the combined run (7g).
+
+**Rounds before the stop** (`results/student/dagger_e2a`, validation seeds
+0–99, **E**; everything else as 7b). Two rounds are too few to compare with
+anything; the numbers are recorded, not interpreted.
+
+| Round | 0 | 1 | 2 |
+|---|---|---|---|
+| Success (of 100) | 0 | 0 | 7 |
+| `dagger_a1` success | 0 | 1 | 5 |
+| Gap (`dagger_a1`) | – | 0.329 (0.338) | 0.273 (0.289) |
+| Fit (`dagger_a1`) | 0.030 (0.033) | 0.081 (0.093) | 0.090 (0.104) |
+| Pose gap (`dagger_a1`) | – | 2.92 (2.34) | 1.33 (1.72) |
+
+Round 0 collected the same 1,271 teacher-driven episodes as `dagger_a1`
+(same seeds). Its checkpoint, `ckpt_round0.pt`, sets the DART noise of the
+combined run (7g).
+
+### 7f. E3 and E4 as built (2026-12-01)
+
+Asked for by the user on 2026-12-01 ("matching our data setups to be more
+robust"). They run together with E2a and the shift change in one run
+(7g).
+
+**E3: a pose head that must read the image** (`--aux-targets world
+--aux-mask 0.35`; `--aux-weight` keeps its meaning):
+- **Targets:** the 12 world-frame partner values `info["privileged"][...,
+  31:43]` (position, velocity, normal, finger direction;
+  `PARTNER_TRUTH_LAYOUT` in `dap/envs/dap_env.py`), latency-matched like
+  the labels and normalized by their round-0 statistics
+  (`dap.e2e_student.world_targets`). These are what the published student
+  estimates (`dap/student.py`, **V** in code). Unlike the 15 relative
+  targets, they do not depend on our arm.
+- **Input:** the same image features and normalized proprio as the action
+  head, but the proprio is zeroed (after normalization) on 35% of training
+  samples, drawn per sample. 35% is the published student's rate
+  (`dap/student.py` and `dap/student_spatial.py`, **V** in code; its README
+  calls it a project design choice). The action head always gets the
+  proprio, as the published student's frozen actor does. No masking at
+  inference or in the `gap_pose_mse` diagnostic.
+
+**E4: round 0 from three kinds of driver** (Ours: the same 30k-step
+budget, in thirds):
+- 10k steps teacher-driven (the first jobs of `dagger_a1`'s round 0, same
+  seeds).
+- 10k steps teacher-driven with DART noise (`--warm-noise-steps`). DART
+  injects Gaussian noise "into the supervisor's policy while demonstrating"
+  and trains on the supervisor's own controls at the visited states (Laskey
+  et al. 2017, abstract, section 4 and Eq. 2, **V**). Here:
+  - the noise is added to the executed action only, then clipped to
+    [−1, 1] as the env does; the stored label stays the teacher's clean
+    action;
+  - it is drawn independently per step, from one stream per episode of a
+    job, so collection stays the same for any number of workers;
+  - its covariance is DART's estimate for squared loss: the second moment of
+    the current policy's action errors on held-out supervisor
+    demonstrations, not rescaled (α = T·tr(Σ̂), as in their MuJoCo runs;
+    section 4.1 and appendix, **V**). Our stand-in for "the current
+    policy" is `dagger_e2a`'s round-0 checkpoint (the same spatial encoder,
+    trained on 30k clean teacher steps; the user's choice), scored on 3k
+    held-out teacher-driven steps (seed 89; Ours). One noise update, as in
+    their robot experiment (K = 2, **V**).
+- 10k steps driven by early students, labelled by the teacher
+  (`--warm-drivers`): `dagger_a1` rounds 1 and 3, 5k steps each (Ours;
+  1% and 19% on validation seeds 0–99). The published student's first data
+  likewise include 768 episodes of a weaker depth policy (its training
+  README, **V**).
+- Round 0 is never dropped from the capped dataset, so these states stay
+  in training throughout.
+
+**Checks** (`tests/test_e2e_student.py`, **E**): the world targets are the
+partner truth; the pose head's proprio is zeroed on 35% ± 3% of 4,000
+training samples and on none at inference, and the action head's never;
+under noise the executed actions differ from the labels while the labels
+stay the teacher's, and the same stream gives the same noise; the
+covariance is the errors' second moment.
+
+### 7g. The combined run (`dagger_c1`)
+
+Chosen by the user on 2026-12-01 in place of separate runs: every change
+below at once, everything else as 7b (bank, teacher, 15 rounds of 30k steps,
+5 epochs, cap 150k, Adam 3e-4, batch 256, pose-loss weight 1.0, selection
+on validation seeds 0–99, check on 100–299). Started 2026-12-01 02:48.
+
+**A win cannot be credited to any single change.** Against `dagger_a1`
+this run tests the whole package. A difference may come from any of the
+changes, and one may hide another's effect. Section 7c's per-change
+predictions are not tested.
+
+**Every change from `dagger_a1`** (`--arch spatial_pub`,
+`PublishedStyleSpatialNet`; labels as at the top of this document):
+
+| # | Change | Label |
+|---|---|---|
+| 1 | Spatial-softmax keypoints instead of flatten plus dense: conv 3–4 at stride 1, 64 keypoints on the 30×53 grid, softmax without temperature, x, y on a −1…1 grid, and per keypoint the expected depth in each of the 3 frames (7e) | Levine et al. 2016 §5.1 and robomimic's code (**V**) for the softmax and grid; the published student's 30×53 heatmap grid (**V**, code); stride, 64 keypoints and the depth readout **Ours** |
+| 2 | No random shift (`--shift 0 0`) | the published spatial student's `--shift 0` (**V**, its README) |
+| 3 | Depth input: no return (0) set to the 3 m far plane, then (depth − 1.5) / 0.75, at full 212×120 resolution (no 2×2 pooling). Replaces depth / z_far with holes at 0 | `pack_depth` and `(depth - 1500) / 750` in `dap/student.py` and `dap/student_spatial.py` (**V**, code); full resolution **Ours** (the user's choice) |
+| 4 | The keypoints' expected depths read from that normalized input, the minimum per 4×4 block, so a hole reads as the far plane | **Ours**, consistent with 3 |
+| 5 | Conv → GroupNorm(4, channels) → SiLU after every conv, with our kernels, strides and channels; SiLU in the action and pose heads; tanh output kept | `conv()` in `dap/student_spatial.py` (**V**, code); SiLU in the heads as in its `head` (**V**) |
+| 6 | Zero action until the first frame has arrived (newest frame all zeros), in validation, the check and student-driven collection | `forward` in `dap/student.py` (**V**, code) |
+| 7 | Steps without a frame left out of the action loss (the pose loss keeps them) | **Ours**: the policy never acts on them |
+| 8 | E3: pose head on the 12 world-frame partner values, its proprio zeroed on 35% of training samples (7f) | targets and rate as the published student (**V**, code) |
+| 9 | E4: round 0 = 10k clean teacher + 10k teacher with DART noise + 5k steps each driven by `dagger_a1` rounds 1 and 3 (7f) | DART's noise form and covariance (Laskey et al. 2017, **V**); the split and drivers **Ours** |
+| 10 | Noise covariance from `dagger_e2a/ckpt_round0.pt` on 3k held-out teacher steps | the user's choice; held-out size **Ours** |
+| 11 | Trained in the default memory layout (`--no-channels-last`) | for speed (below; **E**); it also gives the exact maths |
+
+Not changed: the frame-stack (3 frames), 212×120, no memory, the teacher's
+labels and MSE action loss, the dataset cap, and every seed split. No
+heatmap and no crop. The "gap" diagnostic still includes the steps without
+a frame, where this student outputs zero; `dagger_a1`'s included its own
+actions there.
+
+**Measured before the run** (**E**, M3 Pro):
+- 253k deployed parameters, 346k with the pose head; 2.4 ms per action on
+  one CPU thread.
+- GroupNorm halves training speed on MPS: 1,009 samples/s channels-last
+  and 1,261 in the default layout, against 1,909 for `spatial` without
+  it. The run should take about 3.5–4 h.
+- Existing checkpoints act bit-identically to the committed code
+  (`dagger_a1` round 15 and `dagger_g1` round 5, including a step before
+  the first frame), and `dagger_e2a`'s load as before.
+- `make test`: 166 passed. New tests: holes go to the far plane, including
+  in the keypoint depths; the GroupNorm/SiLU layout; a zero action before
+  the first frame in `Student` and in collection; that labels on no-frame
+  steps change nothing in training.
+- **Plumbing run** (`results/student/plumbing_c1`, the same options at a
+  tiny scale; not a result): every part ran. The DART noise's per-joint
+  standard deviation came out at 0.11–0.25 (in action units, of ±1). The
+  noisy teacher still succeeded in 31 of 32 episodes, the `dagger_a1`
+  round-1 and round-3 drivers in 0 of 35 and 2 of 25.
+
+**Provenance.** The code was uncommitted when the run started (provenance
+`f187893-dirty`). A copy and the diff from `f187893` are in
+`results/student/dagger_c1/code/`.
+
+```bash
+.venv/bin/python scripts/train_e2e_student.py --name dagger_c1 --arch spatial_pub --shift 0 0 \
+    --no-channels-last --aux-weight 1 --aux-targets world --aux-mask 0.35 \
+    --warm-steps 10000 --warm-noise-steps 10000 \
+    --noise-from results/student/dagger_e2a/ckpt_round0.pt \
+    --warm-drivers results/student/dagger_a1/ckpt_round1.pt results/student/dagger_a1/ckpt_round3.pt \
+    --warm-driver-steps 5000 > results/student/dagger_c1.log 2>&1
+```
+
+### 7h. Result of the combined run (`dagger_c1`)
+
+**Training and selection** (validation seeds 0–99, **E**; 15 rounds,
+02:48–05:50, 3.0 h):
+
+| Round | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `dagger_c1` success (of 100) | 9 | 35 | 27 | 37 | 44 | 54 | 58 | 56 | 65 | 59 | 65 | 66 | 71 | **71** | 70 | 70 |
+| `dagger_a1` success | 0 | 1 | 5 | 19 | 15 | 16 | 20 | 16 | 19 | 21 | 25 | 26 | 20 | 23 | 29 | 33 |
+| `dagger_c1` mean loss | 12.1 | 10.3 | 9.4 | 8.8 | 8.8 | 7.0 | 7.1 | 7.2 | 6.2 | 7.0 | 6.4 | 5.7 | 5.0 | **4.8** | 5.5 | 5.0 |
+| `dagger_c1` gap | – | 0.246 | 0.180 | 0.173 | 0.150 | 0.139 | 0.139 | 0.132 | 0.126 | 0.111 | 0.114 | 0.112 | 0.111 | 0.102 | 0.106 | 0.102 |
+| `dagger_a1` gap | – | 0.338 | 0.289 | 0.215 | 0.204 | 0.195 | 0.189 | 0.189 | 0.186 | 0.180 | 0.182 | 0.178 | 0.169 | 0.184 | 0.185 | 0.165 |
+| `dagger_c1` fit | 0.054 | 0.072 | 0.069 | 0.062 | 0.057 | 0.053 | 0.050 | 0.048 | 0.046 | 0.044 | 0.041 | 0.040 | 0.039 | 0.038 | 0.036 | 0.035 |
+
+- **Selected:** round 13 (`ckpt_round13.pt`), 71/100 [Wilson 95%: 61.5,
+  79.0], by the rule set before the runs (success, then mean loss: round
+  12 also scored 71, at loss 4.97 against 4.82).
+- Round 0 already scored 9 (`dagger_a1`: 0) and round 1 35, above
+  `dagger_a1`'s best round. Success levelled off at 65–71 from round 8.
+- The gap fell below `dagger_a1`'s in every round (0.102 against 0.165 in
+  round 15). The fit fell further, so the gap is about 2.9× the fit,
+  against 2.1× for `dagger_a1`: it fits its training data relatively more
+  closely, yet generalizes better in absolute terms.
+- Round 0 (**E**): 1,276 episodes. Rollout success 94% for the clean
+  teacher (441 episodes), 91% with DART noise (403; per-joint noise std
+  0.10–0.24), 2% and 14% for `dagger_a1` rounds 1 and 3 (240 and 192).
+
+**Check on validation seeds 100–299** (`scripts/check_e2e_student.py`,
+`results/student_check/dagger_c1_ckpt_round13/`, **E**; a check, not a
+result: the evaluation seeds are untouched). The three baselines were
+rerun and matched `dagger_a1`'s check row for row (600 rows, every field
+but timings). The published student (`models/policies/student.pt`) was also
+run on the same seeds, with the same config, frozen scenarios and
+`run_policy_trial` (`results/student_check/published_student/`, a scratch
+script; seeds 100–299 were used in selecting neither student). It acts
+through its own teacher, not ours.
+
+| | Success [Wilson 95%] | Contact | Collision | Timeout | Mean loss | Median rot err at contact |
+|---|---|---|---|---|---|---|
+| **`dagger_c1` round 13** | **72.0% [65.4, 77.8]** | 77.0% | 10.0% | 13.0% | 4.86 | 4.0° |
+| `dagger_a1` round 15 | 37.0% [30.6, 43.9] | 64.0% | 23.5% | 12.5% | 9.27 | 12.2° |
+| Published student | 67.0% [60.2, 73.1] | 81.5% | 15.5% | 3.0% | 6.00 | 7.3° |
+| `servo_depth` | 14.0% [9.9, 19.5] | 18.5% | 73.0% | 8.5% | 16.36 | 12.3° |
+| `servo_gt_cam` | 83.5% [77.7, 88.0] | 84.0% | 16.0% | 0 | 4.86 | 0.6° |
+| Teacher | 93.0% [88.6, 95.8] | 93.5% | 5.0% | 1.5% | 2.11 | 1.6° |
+
+Paired on the same 200 seeds (exact McNemar on success; paired bootstrap
+on loss, `dagger_c1` minus the other):
+
+| Against | Only `dagger_c1` succeeds | Only the other | p | Loss difference [95%] |
+|---|---|---|---|---|
+| `dagger_a1` round 15 | 79 | 9 | < 0.0001 | −4.40 [−5.42, −3.43] |
+| Published student | 27 | 17 | 0.17 | −1.14 [−1.96, −0.32] (p = 0.008) |
+| `servo_gt_cam` | 20 | 43 | 0.005 | −0.00 [−1.13, 1.18] |
+| Teacher | 2 | 44 | < 0.0001 | +2.76 [1.91, 3.62] |
+
+- **The package roughly doubles success over `dagger_a1`** (37% → 72%).
+  Which of the 11 changes did it cannot be told from this run (7g).
+- **Against the published student it is level on success and better on
+  loss.** 72% against 67% is not a resolved difference (p = 0.17; 7b
+  expected about 10 points to be needed). The loss is lower by 1.1, and
+  the median rotation error at contact is 4.0° against 7.3°. Both
+  students were checked on seeds neither was chosen on, but with
+  different teachers.
+- **Palm-to-palm contact without collision** (outcome "contact"): 77.0%,
+  against 64.0% for `dagger_a1` (46 vs 20 discordant seeds, p = 0.002)
+  and 81.5% for the published student (14 vs 23, p = 0.19). Contacts
+  with the palm normals within 15° (`palm_ok`): 153, against 119 and 156.
+- **The roll problem of 5f is mostly gone.** 10 contacts failed on
+  rotation (`dagger_a1`: 54; published: 29): 7 on finger roll only, 1 on
+  both parts, 2 on neither alone; none flipped by more than 90°. The
+  median rotation error at contact fell from 12.2° to 4.0°, and the
+  median position error from 2.6 to 1.6 cm.
+- **What is left is the approach.** 46 trials never make a valid contact:
+  - 20 collisions: 10 with a non-palm pair penetrating, 10 with the palm
+    boxes overlapping without a valid contact (`dagger_a1`: 24 and 23);
+  - 26 timeouts, hovering a median 3.6 cm from the partner palm at 10.6°
+    (`dagger_a1`: 25, at 3.9 cm). The published student times out 6
+    times. Timeouts are now the largest failure.
+- **By peak partner speed** (below 0.3, 0.3–0.75, above 0.75 m/s; 38, 124
+  and 38 seeds): 66%, 79% and 55% (published: 63%, 77% and 39%;
+  `dagger_a1`: 47% below 0.3 and 24% above 0.75, section 5e).
+- **No shrinkage on the check:** 72% here against 71% on the selection
+  seeds.
 
 ## References (new here; others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
 

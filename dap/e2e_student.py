@@ -14,9 +14,10 @@ the last three delivered head-camera depth frames. The frozen teacher
     round is dropped; round 0 and the newest round are always kept (Ours).
     Each episode's depth frames are stored once, as float16.
 
-Two networks share the depth encoder: `StudentNet` (arch "stack", no
-memory) and `RecurrentStudentNet` (arch "gru", a GRU over the episode,
-trained on whole episodes from a zero state, as it runs).
+Three networks share the depth encoder: `StudentNet` (arch "stack", no
+memory), `SpatialSoftmaxNet` (arch "spatial", the stack with spatial-softmax
+keypoints instead of flatten) and `RecurrentStudentNet` (arch "gru", a GRU
+over the episode, trained on whole episodes from a zero state, as it runs).
 
     student = load_student("results/student/<run>/ckpt_round5.pt")
     student.reset()                  # at the start of every episode
@@ -50,25 +51,38 @@ class _DepthEncoder(nn.Module):
     and clipped to +-10."""
 
     arch = None
+    hold_until_frame = False  # act (and train) only once a frame has arrived
 
     def __init__(self, proprio_mean, proprio_std, z_far, shape):
         super().__init__()
         self.shape, self.z_far = tuple(shape), float(z_far)
         self.register_buffer("p_mean", th.as_tensor(proprio_mean, dtype=th.float32))
         self.register_buffer("p_std", th.as_tensor(proprio_std, dtype=th.float32))
-        self.cnn = nn.Sequential(
+        self.cnn = self._make_cnn()
+        with th.no_grad():
+            self.n_features = (self.image_features(th.zeros(1, FRAME_STACK, *self.shape)).shape[1]
+                               + PROPRIO_DIM)
+
+    def _make_cnn(self):
+        return nn.Sequential(
             nn.Conv2d(FRAME_STACK, 32, 5, stride=2, padding=2), nn.ReLU(),
             nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(),
             nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.ReLU(),
             nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.ReLU(),
             nn.Flatten())
-        with th.no_grad():
-            self.n_features = self.cnn(th.zeros(1, FRAME_STACK, *self.shape)).shape[1] + PROPRIO_DIM
+
+    def normalize(self, depth):
+        """depth (N, 3, H, W) metres -> the CNN's input."""
+        return depth / self.z_far
+
+    def image_features(self, x):
+        """x (N, 3, H, W) = `normalize(depth)` -> (N, F)."""
+        return self.cnn(x)
 
     def encode(self, depth, proprio):
         """depth (N, 3, H, W) metres, proprio (N, 31) raw -> (N, n_features)."""
         p = th.clamp((proprio - self.p_mean) / self.p_std, -CLIP_OBS, CLIP_OBS)
-        return th.cat([self.cnn(depth / self.z_far), p], dim=1)
+        return th.cat([self.image_features(self.normalize(depth)), p], dim=1)
 
     def config(self):
         return dict(arch=self.arch, proprio_mean=self.p_mean.cpu().numpy(),
@@ -78,32 +92,46 @@ class _DepthEncoder(nn.Module):
 class StudentNet(_DepthEncoder):
     """The frame-stack CNN with no memory: the encoder, then an MLP 256-256
     to 7 actions in (-1, 1) (tanh). With `aux_mean`/`aux_std`, also a pose
-    head on the same encoder (training only): MLP 256 to the 15
-    `pose_targets`, normalized by those statistics."""
+    head on the same encoder (training only): MLP 256 to the `aux_targets`
+    kind of AUX_TARGETS ("relative": the 15 `pose_targets`; "world": the 12
+    world-frame partner values), normalized by those statistics. With
+    `aux_mask`, the pose head's copy of the normalized proprio is zeroed on
+    that fraction of training samples (the action head always gets it)."""
 
     arch, recurrent = "stack", False
+    act_fn = nn.ReLU  # the hidden layers' activation
 
-    def __init__(self, proprio_mean, proprio_std, z_far, shape, aux_mean=None, aux_std=None):
+    def __init__(self, proprio_mean, proprio_std, z_far, shape, aux_mean=None, aux_std=None,
+                 aux_targets="relative", aux_mask=0.0):
         super().__init__(proprio_mean, proprio_std, z_far, shape)
-        self.mlp = nn.Sequential(nn.Linear(self.n_features, 256), nn.ReLU(),
-                                 nn.Linear(256, 256), nn.ReLU(), nn.Linear(256, 7), nn.Tanh())
+        self.aux_targets, self.aux_mask = aux_targets, float(aux_mask)
+        self.mlp = nn.Sequential(nn.Linear(self.n_features, 256), self.act_fn(),
+                                 nn.Linear(256, 256), self.act_fn(), nn.Linear(256, 7), nn.Tanh())
         self.has_aux = aux_mean is not None
         if self.has_aux:
             self.register_buffer("aux_mean", th.as_tensor(aux_mean, dtype=th.float32))
             self.register_buffer("aux_std", th.as_tensor(aux_std, dtype=th.float32))
-            self.aux_head = nn.Sequential(nn.Linear(self.n_features, 256), nn.ReLU(),
-                                          nn.Linear(256, POSE_DIM))
+            self.aux_head = nn.Sequential(nn.Linear(self.n_features, 256), self.act_fn(),
+                                          nn.Linear(256, len(aux_mean)))
 
     def forward(self, depth, proprio, lengths=None, aux=False):
         """depth (N, 3, H, W) metres, proprio (N, 31) raw -> (N, 7), and with
-        `aux` also the normalized pose prediction (N, 15)."""
+        `aux` also the normalized pose prediction."""
         x = self.encode(depth, proprio)
-        return (self.mlp(x), self.aux_head(x)) if aux else self.mlp(x)
+        if not aux:
+            return self.mlp(x)
+        xa = x
+        if self.training and self.aux_mask:
+            keep = (th.rand(len(x), 1, device=x.device) >= self.aux_mask).to(x.dtype)
+            xa = th.cat([x[:, :-PROPRIO_DIM], x[:, -PROPRIO_DIM:] * keep], dim=1)
+        return self.mlp(x), self.aux_head(xa)
 
     def config(self):
         c = super().config()
         if self.has_aux:
             c.update(aux_mean=self.aux_mean.cpu().numpy(), aux_std=self.aux_std.cpu().numpy())
+            if (self.aux_targets, self.aux_mask) != ("relative", 0.0):
+                c.update(aux_targets=self.aux_targets, aux_mask=self.aux_mask)
         return c
 
     def initial_state(self):
@@ -112,6 +140,88 @@ class StudentNet(_DepthEncoder):
     def act(self, depth, proprio, h):
         """One step: depth (3, H, W), proprio (31,) -> (action (7,), state)."""
         return self(depth[None], proprio[None])[0], h
+
+
+class SpatialSoftmaxNet(StudentNet):
+    """StudentNet with spatial-softmax keypoints in place of flatten
+    (docs/e2e_student_design.md, section 7e). Four convs as in the stack,
+    the last two at stride 1, so the maps stay at a quarter of the image
+    (30 x 53 at 212 x 120, the grid of the published student's heatmap).
+    Each of the 64 channels becomes a keypoint: a softmax over its map
+    (no temperature, as Levine et al. 2016, section 5.1), then the expected
+    image position (x, y in [-1, 1], robomimic's grid) and the expected
+    depth / z_far in each of the 3 frames, read from the frame pooled to the
+    same grid by its nearest return per 4 x 4 block (0 = no return stays 0).
+    320 image features, then the proprio and StudentNet's heads."""
+
+    arch = "spatial"
+    POOL = 4  # the two stride-2 convs
+
+    def _make_cnn(self):
+        return nn.Sequential(
+            nn.Conv2d(FRAME_STACK, 32, 5, stride=2, padding=2), nn.ReLU(),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(64, 64, 3, stride=1, padding=1), nn.ReLU(),
+            nn.Conv2d(64, 64, 3, stride=1, padding=1), nn.ReLU())
+
+    def image_features(self, x):
+        f = self.cnn(x)
+        N, C, h, w = f.shape
+        att = th.softmax(f.reshape(N, C, h * w), dim=-1)  # (N, C, hw)
+        ys, xs = th.meshgrid(th.linspace(-1, 1, h, device=x.device),
+                             th.linspace(-1, 1, w, device=x.device), indexing="ij")
+        xy = att @ th.stack([xs.reshape(-1), ys.reshape(-1)], dim=1)  # (N, C, 2)
+        z = att @ self.depth_grid(x).reshape(N, -1, h * w).transpose(1, 2)  # (N, C, 3)
+        return th.cat([xy.reshape(N, -1), z.reshape(N, -1)], dim=1)
+
+    def depth_grid(self, x):
+        """The input pooled to the keypoint grid by nearest return."""
+        return nearest_return(x, self.POOL)
+
+
+class PublishedStyleSpatialNet(SpatialSoftmaxNet):
+    """SpatialSoftmaxNet with the published student's input and layers
+    (docs/e2e_student_design.md, section 7g; dap/student.py and
+    dap/student_spatial.py, imported in idea only):
+      - depth with no return (0) set to the 3 m far plane, then
+        (depth - 1.5) / 0.75, at full resolution (no 2 x 2 pooling);
+      - Conv -> GroupNorm(4, out) -> SiLU after every conv (their `conv`),
+        with the stack's kernels, strides and channels; SiLU in the heads;
+      - the keypoints' expected depths read from that normalized input, so
+        a hole reads as the far plane (the nearest return per 4 x 4 block
+        is then just its minimum);
+      - a zero action until the first frame has arrived (their `forward`),
+        and those steps left out of the action loss (`fit`)."""
+
+    arch = "spatial_pub"
+    act_fn = nn.SiLU
+    hold_until_frame = True
+    FAR = 3.0  # m: pack_depth's value for no return (= the camera's z_far)
+
+    def _make_cnn(self):
+        def conv(i, o, k, s):
+            return [nn.Conv2d(i, o, k, stride=s, padding=k // 2), nn.GroupNorm(4, o), nn.SiLU()]
+        return nn.Sequential(*conv(FRAME_STACK, 32, 5, 2), *conv(32, 64, 3, 2),
+                             *conv(64, 64, 3, 1), *conv(64, 64, 3, 1))
+
+    def normalize(self, depth):
+        return (th.where(depth > 0, depth, self.FAR) - 1.5) / 0.75
+
+    def depth_grid(self, x):
+        return -F.max_pool2d(-x, self.POOL, self.POOL, ceil_mode=True)
+
+
+def has_frame(depth):
+    """(..., 3, H, W) stacks -> whether the newest frame has arrived (is not
+    all zeros, as dap/student.py tests it)."""
+    return (depth[..., -1, :, :] != 0).flatten(-2).any(-1)
+
+
+def nearest_return(x, k):
+    """The smallest positive value in each k x k block (partial blocks at
+    the far edges included), 0 where the block has no return."""
+    m = -F.max_pool2d(-th.where(x > 0, x, th.inf), k, k, ceil_mode=True)
+    return th.where(th.isinf(m), 0.0, m)
 
 
 class RecurrentStudentNet(_DepthEncoder):
@@ -150,7 +260,8 @@ class RecurrentStudentNet(_DepthEncoder):
         return dict(super().config(), hidden=self.hidden)
 
 
-NETS = {"stack": StudentNet, "gru": RecurrentStudentNet}
+NETS = {"stack": StudentNet, "gru": RecurrentStudentNet, "spatial": SpatialSoftmaxNet,
+        "spatial_pub": PublishedStyleSpatialNet}
 POSE_DIM = 15
 
 
@@ -164,6 +275,18 @@ def pose_targets(privileged):
     f = teacher_features(privileged)
     v = np.asarray(privileged, np.float32)[..., _S["partner_v"]]
     return np.concatenate([f[..., PRIVILEGED_DIM:PRIVILEGED_DIM + 3], v, f[..., -9:]], axis=-1)
+
+
+def world_targets(privileged):
+    """(..., 43) privileged vectors -> (..., 12): the partner palm's position,
+    velocity, normal and finger direction in the world frame
+    (PARTNER_TRUTH_LAYOUT), as old as the student's newest frame: what the
+    published student estimates (dap/student.py). They do not depend on our
+    arm, so the arm state cannot stand in for the image."""
+    return np.asarray(privileged, np.float32)[..., PROPRIO_DIM:]
+
+
+AUX_TARGETS = {"relative": pose_targets, "world": world_targets}
 
 
 def build_net(config):
@@ -212,9 +335,11 @@ class Student:
         self.h = self.net.initial_state()
 
     def __call__(self, obs):
+        depth = th.as_tensor(obs["depth"])
+        if self.net.hold_until_frame and not has_frame(depth):
+            return np.zeros(7)
         with th.no_grad():
-            a, self.h = self.net.act(th.as_tensor(obs["depth"]), th.as_tensor(obs["proprio"]),
-                                     self.h)
+            a, self.h = self.net.act(depth, th.as_tensor(obs["proprio"]), self.h)
         return a.numpy().astype(np.float64)
 
 
@@ -262,10 +387,14 @@ class VisibilityEnv(DapEnv):
         return self._palm_px[id(self.stack[-1])] if self.stack else -1
 
 
-def _episode(env, obs, info, teacher, net):
+def _episode(env, obs, info, teacher, net, noise=None):
     """Runs one episode from (obs, info). Returns its record and the next
     reset's (obs, info). Frames are stored once each: `idx` holds, per step,
-    the episode-local indices of the stacked frames (-1 = the zero padding)."""
+    the episode-local indices of the stacked frames (-1 = the zero padding).
+    With `noise` = (L, rng) and no `net`, the teacher drives with Gaussian
+    noise L @ N(0, I) added to its action, clipped to [-1, 1] as the env
+    does (DART, Laskey et al. 2017): `drove` is the noisy action executed,
+    `act` (the label) stays the teacher's clean action."""
     frames, last = [], None
     h = net.initial_state() if net is not None else None
     rec = {k: [] for k in ("idx", "proprio", "priv", "act", "drove", "palm_px")}
@@ -280,6 +409,11 @@ def _episode(env, obs, info, teacher, net):
         label = teacher.label(info["privileged"])
         if net is None:
             a = label
+            if noise is not None:
+                L, rng = noise
+                a = np.clip(label + L @ rng.standard_normal(len(label)), -1.0, 1.0)
+        elif net.hold_until_frame and not has_frame(th.as_tensor(obs["depth"])):
+            a = np.zeros(7, np.float32)  # as Student does
         else:
             with th.no_grad():
                 a, h = net.act(th.as_tensor(obs["depth"]), th.as_tensor(obs["proprio"]), h)
@@ -315,7 +449,8 @@ def _segment(args, beat):
     from dap.e2e_runner import lazy_bank
     from dap.teacher import load_teacher
 
-    bank, teacher_path, state, n_steps, max_episodes, seg_eps, seed, rng_state, palm_label = args
+    (bank, teacher_path, state, n_steps, max_episodes, seg_eps, seed, rng_state, palm_label,
+     noise_L, ep0) = args
     th.set_num_threads(1)
     env = VisibilityEnv(obs_mode="pixels", bank=lazy_bank(bank), palm_label=palm_label)
     # (Loaded here: a teacher pickled in the parent labelled up to 3e-5 differently, **E**.)
@@ -335,7 +470,10 @@ def _segment(args, beat):
     episodes, n = [], 0
     while n < n_steps and len(episodes) < max_episodes:
         before = env.np_random.bit_generator.state  # = before the next reset (steps draw nothing)
-        ep, (obs, info) = _episode(env, obs, info, teacher, net)
+        noise = None
+        if noise_L is not None:  # one stream per episode of the job, whichever part runs it
+            noise = (np.asarray(noise_L), np.random.default_rng([seed, ep0 + len(episodes)]))
+        ep, (obs, info) = _episode(env, obs, info, teacher, net, noise)
         gc.collect()  # old scenes sit in reference cycles (see `collect`)
         episodes.append(ep)
         n += len(ep["act"])
@@ -346,11 +484,13 @@ def _segment(args, beat):
 
 
 def collect(n_steps, bank, teacher_path, net=None, workers=8, seed=0, job_steps=800,
-            job_episodes=40, palm_label=True):
+            job_episodes=40, palm_label=True, noise_cov=None):
     """About `n_steps` steps in whole episodes on the bank: teacher-driven
     when `net` is None, else driven by `net` (a CPU copy, deterministic).
-    Every step carries the frozen teacher's label. Returns the episodes in
-    job order (the same for any `workers`).
+    With `noise_cov` (7 x 7) and no `net`, the teacher's executed actions get
+    Gaussian noise of that covariance (`_episode`), the same for any
+    `workers`. Every step carries the frozen teacher's clean label. Returns
+    the episodes in job order (the same for any `workers`).
 
     Work is split into jobs of at most `job_steps` steps and `job_episodes`
     episodes (job i seeded seed * 1000 + i). Every reset builds a new scene
@@ -365,13 +505,16 @@ def collect(n_steps, bank, teacher_path, net=None, workers=8, seed=0, job_steps=
     if net is not None:
         state = dict(state_dict={k: v.detach().cpu() for k, v in net.state_dict().items()},
                      config=net.config())
+    if noise_cov is not None and net is not None:
+        raise ValueError("noise is for teacher-driven collection")
+    noise_L = None if noise_cov is None else np.linalg.cholesky(np.asarray(noise_cov, float))
     lazy = str(lazy_bank_path(bank))
     seg_eps = scenes_per_job()
     episodes, n, j = [], 0, 0
     while n < n_steps:  # short jobs (episode cap) can leave a remainder
         k = -(-(n_steps - n) // job_steps)
         args = [(lazy, str(teacher_path), state, job_steps, job_episodes, seg_eps,
-                 seed * 1000 + j + i, None, palm_label) for i in range(k)]
+                 seed * 1000 + j + i, None, palm_label, noise_L, 0) for i in range(k)]
         job_of = list(range(k))
         j += k
 
@@ -381,7 +524,7 @@ def collect(n_steps, bank, teacher_path, net=None, workers=8, seed=0, job_steps=
                 return None
             a = args[i]
             nxt = (*a[:3], a[3] - sum(len(e["act"]) for e in eps), a[4] - len(eps), a[5], a[6],
-                   rng_state, a[8])
+                   rng_state, a[8], a[9], a[10] + len(eps))
             args.append(nxt)
             job_of.append(job_of[i])
             return nxt
@@ -515,8 +658,11 @@ def fit(net, data, epochs, batch_size=256, lr=3e-4, shift=(6, 10), device="cpu",
     the teacher's labels, with random shifts. A recurrent net trains on
     whole episodes (batches of at least `batch_size` steps), each from a
     zero state. With `aux_weight`, the loss adds that times the pose head's
-    MSE to the normalized `pose_targets`. Returns the last epoch's per-step
-    squared action errors (mean over the 7 actions), palm pixel counts, and
+    MSE to its normalized targets (`AUX_TARGETS`). A net that holds still
+    until its first frame (`hold_until_frame`) leaves the steps without a
+    frame out of the action loss, since it never acts on them (the pose
+    loss keeps them). Returns the last epoch's per-step squared action
+    errors (mean over the 7 actions; trained steps only), palm pixel counts, and
     mean normalized pose error (nan without the pose loss), all augmented
     as trained (the fit diagnostic). `channels_last` stores conv weights
     and inputs channels-last: on MPS 1.26x faster, the same outputs, and
@@ -540,7 +686,8 @@ def fit(net, data, epochs, batch_size=256, lr=3e-4, shift=(6, 10), device="cpu",
             for ids, lengths in groups:
                 b = data.batch(ids)
                 if aux_weight:
-                    b["pose"] = pose_targets(b["priv"])
+                    b["pose"] = AUX_TARGETS[net.aux_targets](b["priv"])
+                b["keep"] = (b["depth"][:, -1] != 0).reshape(len(ids), -1).any(1)
                 yield ep, lengths, b
 
     for ep, lengths, b in _prefetch(batches()):
@@ -557,13 +704,19 @@ def fit(net, data, epochs, batch_size=256, lr=3e-4, shift=(6, 10), device="cpu",
         else:
             a = net(depth, proprio, lengths)
         per = ((a - th.as_tensor(b["act"]).to(device)) ** 2).mean(dim=1)
-        loss = per.mean() + (aux_weight * pose_err if aux_weight else 0.0)
+        if net.hold_until_frame:
+            keep = th.as_tensor(b["keep"]).to(device)
+            action_loss = (per * keep).sum() / keep.sum().clamp(min=1)
+        else:
+            action_loss = per.mean()
+        loss = action_loss + (aux_weight * pose_err if aux_weight else 0.0)
         opt.zero_grad()
         loss.backward()
         opt.step()
         if ep == epochs - 1:
-            err.append(per.detach().cpu().numpy())
-            px.append(b["palm_px"])
+            m = b["keep"] if net.hold_until_frame else slice(None)
+            err.append(per.detach().cpu().numpy()[m])
+            px.append(b["palm_px"][m])
             if aux_weight:
                 aux.append(pose_err.item())
     net.eval()
@@ -572,6 +725,26 @@ def fit(net, data, epochs, batch_size=256, lr=3e-4, shift=(6, 10), device="cpu",
     if not err:
         return np.zeros(0), np.zeros(0), float("nan")
     return np.concatenate(err), np.concatenate(px), float(np.mean(aux)) if aux else float("nan")
+
+
+def action_error_cov(net, episodes, batch_size=512):
+    """The covariance (7 x 7) of `net`'s action errors to the teacher's
+    labels over `episodes` (deterministic, no augmentation): DART's noise
+    for squared loss, the empirical covariance of the current policy's
+    errors on held-out supervisor states (Laskey et al. 2017, section 4.1
+    and its appendix, with alpha = T tr(Sigma), i.e. no rescaling, as in
+    their MuJoCo runs)."""
+    data = Dataset(cap=10**9)
+    data.add(0, episodes)
+    net.cpu().eval()
+    err = []
+    with th.no_grad():
+        for i in range(0, len(data), batch_size):
+            b = data.batch(np.arange(i, min(i + batch_size, len(data))))
+            a = net(th.as_tensor(b["depth"]).float(), th.as_tensor(b["proprio"]))
+            err.append(a.numpy() - b["act"])
+    e = np.concatenate(err).astype(np.float64)
+    return e.T @ e / len(e)  # DART's (1/T) sum of e e^T: about 0, not the errors' mean
 
 
 def pose_error(net, data, block=-1, batch_size=512, device="cpu"):
@@ -587,7 +760,8 @@ def pose_error(net, data, block=-1, batch_size=512, device="cpu"):
             b = data.batch(np.arange(i, min(i + batch_size, start + n)))
             _, pose = net(th.as_tensor(b["depth"]).to(device).float(),
                           th.as_tensor(b["proprio"]).to(device), aux=True)
-            target = (th.as_tensor(pose_targets(b["priv"])).to(device) - net.aux_mean) / net.aux_std
+            target = AUX_TARGETS[net.aux_targets](b["priv"])
+            target = (th.as_tensor(target).to(device) - net.aux_mean) / net.aux_std
             total += float(((pose - target) ** 2).mean(dim=1).sum())
     return total / n
 
@@ -608,14 +782,18 @@ def phase_stats(prefix, err, palm_px, hidden_px):
     return out
 
 
-def new_student(data, arch="stack", aux=False, camera=None):
+def new_student(data, arch="stack", aux=False, camera=None, aux_targets="relative",
+                aux_mask=0.0):
     """A fresh network (`NETS[arch]`) with proprio statistics from `data`
-    (round 0); with `aux`, a stack with a pose head whose target statistics
-    come from `data` too."""
+    (round 0); with `aux`, a feedforward net with a pose head (targets
+    AUX_TARGETS[aux_targets], proprio masked on `aux_mask` of its training
+    samples) whose target statistics come from `data` too."""
     cam = camera or HeadCameraConfig().scaled(0.25)
     mean, std = data.proprio_stats()
     kw = {}
     if aux:
-        t = pose_targets(np.concatenate([b["priv"] for b in data.blocks])).astype(np.float64)
-        kw = dict(aux_mean=t.mean(0), aux_std=np.sqrt(t.var(0) + EPS))
+        t = AUX_TARGETS[aux_targets](np.concatenate([b["priv"] for b in data.blocks]))
+        t = t.astype(np.float64)
+        kw = dict(aux_mean=t.mean(0), aux_std=np.sqrt(t.var(0) + EPS), aux_targets=aux_targets,
+                  aux_mask=aux_mask)
     return NETS[arch](mean, std, cam.z_far, (cam.height, cam.width), **kw)

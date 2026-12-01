@@ -4,6 +4,17 @@
     python scripts/train_e2e_student.py --name s1 --rounds 15 --workers 4
     python scripts/train_e2e_student.py --name g1 --arch gru    # the same, with a GRU
     python scripts/train_e2e_student.py --name a1 --aux-weight 1   # with the pose loss
+    # spatial softmax, no shift, world-frame masked pose loss, mixed round 0 (section 7g)
+    python scripts/train_e2e_student.py --name c1 --arch spatial_pub --shift 0 0 \
+        --no-channels-last --aux-weight 1 --aux-targets world --aux-mask 0.35 \
+        --warm-steps 10000 --warm-noise-steps 10000 \
+        --noise-from results/student/dagger_e2a/ckpt_round0.pt \
+        --warm-drivers results/student/dagger_a1/ckpt_round1.pt \
+                       results/student/dagger_a1/ckpt_round3.pt --warm-driver-steps 5000
+
+Round 0 can also mix in teacher-driven steps with DART noise on the executed
+actions (--warm-noise-steps; labels stay clean) and steps driven by earlier
+student checkpoints (--warm-drivers), all labelled by the teacher.
 
 Round 0 is the teacher driving (--warm-steps steps, fitted for
 --warm-epochs); each later round the student drives for --round-steps steps,
@@ -40,8 +51,8 @@ from dap.bank import provenance  # noqa: E402
 from dap.experiment import Condition, ExperimentConfig  # noqa: E402
 from dap.scoring import dap_loss  # noqa: E402
 from dap.e2e_runner import frozen_scenarios, run_ordered, scenes_per_job  # noqa: E402
-from dap.e2e_student import (Dataset, collect, fit, new_student, phase_stats,  # noqa: E402
-                         pose_error, save_student)
+from dap.e2e_student import (Dataset, action_error_cov, collect, fit, load_student,  # noqa: E402
+                             new_student, phase_stats, pose_error, save_student)
 from scripts.train_teacher import _sha256  # noqa: E402
 
 
@@ -130,11 +141,28 @@ def main():
     ap.add_argument("--workers", type=int, default=8,
                     help="rendering processes (results do not depend on it)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--arch", choices=("stack", "gru"), default="stack",
-                    help="frame-stack CNN, or the same encoder with a GRU (dap.e2e_student.NETS)")
+    ap.add_argument("--arch", choices=("stack", "gru", "spatial", "spatial_pub"), default="stack",
+                    help="frame-stack CNN; the same encoder with a GRU; the stack with "
+                         "spatial-softmax keypoints; or that with the published student's "
+                         "input, GroupNorm + SiLU and hold-until-frame (dap.e2e_student.NETS)")
     ap.add_argument("--aux-weight", type=float, default=0.0,
-                    help="weight of the auxiliary pose loss (stack only; 0: off)")
+                    help="weight of the auxiliary pose loss (stack or spatial; 0: off)")
+    ap.add_argument("--aux-targets", choices=("relative", "world"), default="relative",
+                    help="pose-loss targets: the 15 teacher quantities relative to our palm, or "
+                         "the 12 world-frame partner values (dap.e2e_student.AUX_TARGETS)")
+    ap.add_argument("--aux-mask", type=float, default=0.0,
+                    help="fraction of training samples whose proprio the pose head does not see")
     ap.add_argument("--warm-steps", type=int, default=30_000, help="round 0, teacher-driven")
+    ap.add_argument("--warm-noise-steps", type=int, default=0,
+                    help="round 0 also: steps driven by the teacher plus DART noise (labels clean)")
+    ap.add_argument("--noise-from", type=Path,
+                    help="student checkpoint whose action-error covariance on held-out "
+                         "teacher-driven steps sets the noise (dap.e2e_student.action_error_cov)")
+    ap.add_argument("--noise-heldout-steps", type=int, default=3000,
+                    help="teacher-driven steps the covariance is measured on (not trained on)")
+    ap.add_argument("--warm-drivers", type=Path, nargs="*", default=[],
+                    help="round 0 also: student checkpoints that drive, the teacher labelling")
+    ap.add_argument("--warm-driver-steps", type=int, default=0, help="steps per --warm-drivers")
     ap.add_argument("--warm-epochs", type=int, default=20)
     ap.add_argument("--rounds", type=int, default=15, help="student-driven rounds after round 0")
     ap.add_argument("--round-steps", type=int, default=30_000)
@@ -166,8 +194,10 @@ def main():
     (out / "config.json").write_text(json.dumps(meta, indent=2))
     print(f"bank sha256 {meta['bank_sha256']}", flush=True)
 
-    if args.aux_weight and args.arch != "stack":
-        raise SystemExit("--aux-weight needs --arch stack")
+    if args.aux_weight and args.arch == "gru":
+        raise SystemExit("--aux-weight needs a feedforward --arch (stack or spatial)")
+    if args.warm_noise_steps and not args.noise_from:
+        raise SystemExit("--warm-noise-steps needs --noise-from")
     shift = tuple(args.shift) if any(args.shift) else None
     teacher_rows = _teacher_val(args.teacher)
     frozen = frozen_scenarios(ExperimentConfig(name="student_val", split="val").scenario, "val",
@@ -179,11 +209,39 @@ def main():
         episodes = collect(args.warm_steps if k == 0 else args.round_steps, args.bank,
                            args.teacher, net, args.workers, seed=args.seed * 100 + k,
                            palm_label=not args.no_palm_label)
+        warm = {}
+        if k == 0:  # the other round-0 drivers (seeds 89-99 stay clear of the rounds')
+            warm["teacher"] = len(episodes)
+            if args.warm_noise_steps:
+                held = collect(args.noise_heldout_steps, args.bank, args.teacher, None,
+                               args.workers, seed=args.seed * 100 + 89, palm_label=False)
+                cov = action_error_cov(load_student(args.noise_from).net, held)
+                np.save(out / "noise_cov.npy", cov)
+                print(f"noise covariance from {args.noise_from}: per-joint std "
+                      f"{np.sqrt(np.diag(cov)).round(3).tolist()}", flush=True)
+                del held
+                more = collect(args.warm_noise_steps, args.bank, args.teacher, None, args.workers,
+                               seed=args.seed * 100 + 90, palm_label=not args.no_palm_label,
+                               noise_cov=cov)
+                warm["noise"] = len(more)
+                episodes += more
+            for i, path in enumerate(args.warm_drivers):
+                more = collect(args.warm_driver_steps, args.bank, args.teacher,
+                               load_student(path).net, args.workers, seed=args.seed * 100 + 91 + i,
+                               palm_label=not args.no_palm_label)
+                warm[path.parent.name + "/" + path.stem] = len(more)
+                episodes += more
         t_collect = time.perf_counter() - t0
         stats = dict(round=k, episodes=len(episodes),
                      rollout_success=float(np.mean([e["success"] for e in episodes])),
                      rollout_collision=float(np.mean([e["outcome"] == "collision"
                                                       for e in episodes])))
+        if len(warm) > 1:  # rollout success per round-0 driver, in collection order
+            i = 0
+            for name, n in warm.items():
+                stats[f"warm_{name}"] = dict(episodes=n, success=float(np.mean(
+                    [e["success"] for e in episodes[i:i + n]])))
+                i += n
         if k > 0:  # the student drove: its error to the teacher on its own states
             err = np.concatenate([((e["drove"] - e["act"]) ** 2).mean(1) for e in episodes])
             px = np.concatenate([e["palm_px"] for e in episodes])
@@ -191,7 +249,8 @@ def main():
         stats["dropped_rounds"] = data.add(k, episodes)
         del episodes
         if net is None:
-            net = new_student(data, args.arch, aux=args.aux_weight > 0)
+            net = new_student(data, args.arch, aux=args.aux_weight > 0,
+                              aux_targets=args.aux_targets, aux_mask=args.aux_mask)
             stats["params"] = sum(p.numel() for p in net.parameters())
         elif args.aux_weight:  # pose error on the student's own new states
             stats["gap_pose_mse"] = pose_error(net, data, device=args.device)
