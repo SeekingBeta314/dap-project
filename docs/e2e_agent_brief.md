@@ -1,11 +1,13 @@
 # Brief: continuing the end-to-end depth student
 
 You are picking up the end-to-end (e2e) depth student in
-`/Users/wenfe1/Programs/dap-project` (branch `main`). `AGENTS.md` loads
+`/Users/wenfe1/Programs/dap-project` (branch `e2e-next-steps`, which
+includes the faster pipeline from branch `speedup`). `AGENTS.md` loads
 automatically: follow it.
 
 The user is strict about correctness, honest reporting and exact
-citations, and prefers short, plain explanations. Written 2026-11-30.
+citations, and prefers short, plain explanations. Written 2026-11-30,
+updated 2026-12-01 for the faster pipeline.
 
 ## The task in one paragraph
 
@@ -40,6 +42,8 @@ improve it. **None is approved yet.**
    whole-image version.
 4. **Code:**
    - `dap/e2e_student.py`: networks, collection, the capped dataset, `fit`;
+   - `dap/e2e_runner.py`: worker processes, render slots, the lazy bank
+     and the frozen validation scenarios;
    - `scripts/train_e2e_student.py`: the DAgger loop and command-line
      options;
    - `scripts/check_e2e_student.py`: the check on seeds 100–299;
@@ -83,7 +87,9 @@ machine.
    .venv/bin/python scripts/train_e2e_student.py --name dagger_e1 --aux-weight 1.0 --shift 0 0 > results/student/dagger_e1.log 2>&1
    ```
 
-   - Run it in the background; it takes about 2.5 h on this Mac.
+   - Run it in the background. `dagger_a1` took 2.5 h on the old code; on
+     the faster pipeline a full run should take about 1.7 h (projected
+     from its parts, not yet timed end to end).
    - Every other default already matches `dagger_a1`. Confirm by diffing
      the new `config.json` against `dagger_a1`'s.
    - The selected round is the best on seeds 0–99 by success, then mean
@@ -91,8 +97,12 @@ machine.
    - Then check it on seeds 100–299, which asks for approval as a run:
 
      ```bash
-     .venv/bin/python scripts/check_e2e_student.py results/student/dagger_e1/ckpt_roundK.pt --workers 4
+     .venv/bin/python scripts/check_e2e_student.py results/student/dagger_e1/ckpt_roundK.pt
      ```
+
+     The first check computes and caches the three baseline planners'
+     rows (about 3.3 min in all). Later checks reuse them and take about
+     1 min.
 
    - Pair it against a1's `student` rows on the same seeds: exact McNemar
      on success, paired bootstrap on loss. Use `dap.stats`, in a scratch
@@ -117,7 +127,7 @@ machine.
      - Do not touch the env.
    - **Tests:** add tests for each in `tests/test_e2e_student.py` (shapes,
      masking rate, that labels stay clean under noise). Run `make test` in
-     the background; all 150 tests passed at commit 83f8427.
+     the background; all 154 tests passed at commit b94fe57.
 4. **Record results as new subsections of design doc section 7**: what was
    run, the seed split behind every number, and what it means. Never
    present a check as a result.
@@ -153,9 +163,27 @@ machine.
 
 - **Python:** `.venv/bin/python`. Training uses the `mps` device by
   default.
-- **Collection runs in short-lived worker processes,** because each scene
-  leaks renderer memory on macOS. `collect` already handles this (see its
-  docstring).
+- **Speed and reproducibility** (design doc, "A faster pipeline, the same
+  results", in section 3):
+  - Collection, validation and the check give the same results as the old
+    code. Training differs only by float rounding: channels-last is the
+    default, and `--no-channels-last` gives the old maths exactly.
+  - Network weights start from torch's unseeded global RNG
+    (`new_student`), so two runs with the same arguments still differ.
+    Treat run-to-run variation as real noise when comparing a new run
+    with `dagger_a1`.
+  - Keep the palm label on (the default) when the hidden/visible splits
+    in `rounds.jsonl` matter. `--no-palm-label` makes collection 15–25%
+    faster but turns those splits into nan.
+  - Keep `--workers` at its default of 8; results do not depend on it.
+- **Rendering is limited machine-wide.** Each scene leaks GPU resources
+  until its process exits, and too many alive at once hang the GPU
+  driver. Workers started through `dap/e2e_runner.py` therefore share 8
+  render slots (lock files in `~/.cache/dap_render_slots`). Two training
+  runs can safely run side by side, though only about 1.14× faster in
+  total than one after the other. Rendering scripts that do not use
+  `dap/e2e_runner.py` (e.g. the published study's) do not take slots:
+  don't run them alongside these.
 - **Dataset size:** `dagger_a1` reached 9.1 GB at 124k steps. Keep the cap
   at 150k unless memory allows more.
 - **Tail logs rather than polling;** the runs print one line per round.
