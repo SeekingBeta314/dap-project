@@ -10,7 +10,8 @@ from dap.bank import build_bank, save_bank
 from dap.envs.dap_env import FRAME_STACK, PRIVILEGED_DIM, PRIVILEGED_LAYOUT, PROPRIO_DIM
 from dap.experiment import Condition, ExperimentConfig
 from dap.policy_eval import run_policy_trial
-from dap.e2e_student import (POSE_DIM, Dataset, PublishedStyleSpatialNet, RecurrentStudentNet,
+from dap.e2e_student import (POSE_DIM, Dataset, PublishedStyleSpatialNet, PublishedStyleStackNet,
+                             RecurrentStudentNet,
                              SpatialSoftmaxNet, Student, StudentNet, VisibilityEnv, _episode, _episode_batches,
                              action_error_cov, collect, fit, load_student, nearest_return,
                              new_student, phase_stats, pose_error, pose_targets, random_shift,
@@ -304,6 +305,41 @@ def test_published_style_net_fits_saves_and_loads(tmp_path):
     student = load_student(tmp_path / "pub.pt")
     assert isinstance(student.net, PublishedStyleSpatialNet) and student.net.aux_mask == 0.35
     obs = dict(depth=np.ones((3, 24, 32), np.float32), proprio=np.zeros(PROPRIO_DIM, np.float32))
+    with th.no_grad():
+        want = net.cpu()(th.as_tensor(obs["depth"])[None], th.as_tensor(obs["proprio"])[None])
+    assert np.allclose(student(obs), want[0].numpy(), atol=1e-6)
+
+
+def test_published_style_stack_is_spatial_pub_without_spatial_softmax(tmp_path):
+    shape = (24, 32)
+    th.manual_seed(0)
+    net = PublishedStyleStackNet(np.zeros(PROPRIO_DIM), np.ones(PROPRIO_DIM), 3.0, shape,
+                                 aux_mean=np.zeros(POSE_DIM), aux_std=np.ones(POSE_DIM))
+    stack = StudentNet(np.zeros(PROPRIO_DIM), np.ones(PROPRIO_DIM), 3.0, shape)
+    convs = [(c.kernel_size, c.stride, c.padding, c.out_channels) for c in net.cnn
+             if isinstance(c, th.nn.Conv2d)]
+    assert convs == [(c.kernel_size, c.stride, c.padding, c.out_channels) for c in stack.cnn
+                     if isinstance(c, th.nn.Conv2d)]  # the stack's convs, all at stride 2
+    assert [type(m) for m in net.cnn] == [th.nn.Conv2d, th.nn.GroupNorm, th.nn.SiLU] * 4 + [
+        th.nn.Flatten]
+    assert net.n_features == stack.n_features  # flatten, no keypoints
+    assert isinstance(net.mlp[1], th.nn.SiLU) and isinstance(net.aux_head[1], th.nn.SiLU)
+    d = th.tensor([[[[0.0, 1.5], [3.0, 0.75]]]])
+    assert th.equal(net.normalize(d), _pub_net().normalize(d))  # holes to the far plane
+    # Holds still until its first frame, as spatial_pub.
+    obs = dict(depth=np.zeros((3, *shape), np.float32), proprio=np.ones(PROPRIO_DIM, np.float32))
+    assert np.array_equal(Student(net.eval())(obs), np.zeros(7))
+    # Fits, saves and loads as itself.
+    data = Dataset(cap=1000)
+    data.add(0, [_fake_episode(64, H=24, W=32)])
+    net = new_student(data, "stack_pub", aux=True, camera=_SmallCamera())
+    before, _, _ = fit(net, data, epochs=1, lr=0.0, shift=None, aux_weight=1.0)
+    after, _, pose = fit(net, data, epochs=60, batch_size=32, lr=1e-3, shift=None, aux_weight=1.0)
+    assert np.isfinite(pose) and after.mean() < 0.5 * before.mean()
+    save_student(net, tmp_path / "stack_pub.pt")
+    student = load_student(tmp_path / "stack_pub.pt")
+    assert isinstance(student.net, PublishedStyleStackNet) and student.net.hold_until_frame
+    obs["depth"][:] = 1.0
     with th.no_grad():
         want = net.cpu()(th.as_tensor(obs["depth"])[None], th.as_tensor(obs["proprio"])[None])
     assert np.allclose(student(obs), want[0].numpy(), atol=1e-6)

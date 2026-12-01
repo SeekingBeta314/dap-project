@@ -7,7 +7,8 @@ made and the selected round checked on validation seeds 100–299 (sections
 next runs (2026-11-30). The user chose one combined run instead
 (2026-12-01, sections 7e–7g); its selected round scored 72% on seeds
 100–299 against 37% for `dagger_a1` and 67% for the published student on
-the same seeds (section 7h). Labels as in `docs/setup.md`:
+the same seeds (section 7h). First probes of which changes mattered are in
+section 7i. Labels as in `docs/setup.md`:
 - **V:** verified in the paper or code.
 - **E:** measured here.
 - **Ours:** our choice.
@@ -1039,6 +1040,135 @@ on loss, `dagger_c1` minus the other):
   `dagger_a1`: 47% below 0.3 and 24% above 0.75, section 5e).
 - **No shrinkage on the check:** 72% here against 71% on the selection
   seeds.
+
+### 7i. Which changes mattered: first probes (2026-12-01, **E**)
+
+The user asked which of the combined run's changes did the work. These are
+probes on validation seeds 0–99 only (no check, no evaluation seeds).
+
+**Earlier partial runs, rounds 0–3** (success on seeds 0–99): `dagger_a1`
+0, 1, 5, 19; `dagger_a1_noshift` (no shift only) 0, 2, 4, 5; `dagger_e2a`
+(spatial softmax + no shift) 0, 0, 7; `dagger_c1` 9, 35, 27, 37. Spatial
+softmax and no shift did not give the fast start, alone or together. These
+runs stopped early, so this says nothing about later rounds.
+
+**Hold still at test time only** (`dagger_a1` round 15, outputting zero
+until its first frame; the plain replay matched its stored rows on all 100
+seeds): 30/100 against 33/100 (4 vs 7 discordant seeds, p = 0.55; loss
++0.41 [−0.12, +1.00]). Acting before the first frame was not what held
+`dagger_a1` back. Leaving those steps out of training (change 7) was not
+tested.
+
+**Leave out E4** (`dagger_c1_noE4`): `dagger_c1`'s exact config, but round
+0 is 30k clean teacher steps (no DART noise, no student drivers), 10
+rounds, `--no-palm-label` (diagnostic only), code `58bd4a5`. 12:26–14:19.
+Paired with `dagger_c1` on the same seeds (exact McNemar; paired bootstrap
+on loss, without E4 minus with):
+
+| Round | `dagger_c1` | Without E4 | Only c1 / only without | p | Loss difference [95%] |
+|---|---|---|---|---|---|
+| 0 | 9 | 0 | 9 / 0 | 0.004 | +4.74 [+3.48, +6.00] |
+| 1 | 35 | 26 | 22 / 13 | 0.18 | +2.27 [+0.72, +3.82] |
+| 2 | 27 | 29 | 15 / 17 | 0.86 | +1.49 [+0.11, +2.90] |
+| 3 | 37 | 30 | 14 / 7 | 0.19 | +1.12 [−0.13, +2.30] |
+| 4 | 44 | 44 | 15 / 15 | 1.00 | +0.25 [−1.18, +1.67] |
+| 5 | 54 | 57 | 7 / 10 | 0.63 | +0.25 [−0.72, +1.30] |
+| 6 | 58 | 65 | 6 / 13 | 0.17 | −0.73 [−1.76, +0.25] |
+| 7 | 56 | 63 | 6 / 13 | 0.17 | −1.14 [−2.37, +0.03] |
+| 8 | 65 | 67 | 10 / 12 | 0.83 | −0.11 [−1.44, +1.16] |
+| 9 | 59 | 70 | 5 / 16 | 0.027 | −1.51 [−2.62, −0.48] |
+| 10 | 65 | 70 | 10 / 15 | 0.42 | −0.62 [−2.05, +0.73] |
+
+- **E4 only speeds up the first rounds.** It is clearly ahead in rounds
+  0–2 (loss), level by round 4, and not ahead from round 5 on.
+- **It is not a winner for the final student.** Without it, rounds 6–10
+  average 67% against 61%. That is not a resolved difference: 11 rounds
+  were tested uncorrected (round 9's p = 0.027 would not survive Holm),
+  rounds of one run are not independent, and the spread between two runs
+  with the same config is unknown (network initialisation is unseeded).
+- **The fast start does not need E4 either.** Without it, round 1 is at
+  26% and round 2 at 29%, against 0 and 7 for `dagger_e2a`. That leaves
+  Oliver's depth input with GroupNorm + SiLU (changes 3–5), leaving
+  no-frame steps out of training (7) and E3 (8) as the candidates.
+
+**Leave out E3 too** (`dagger_c1_noE4_noE3`): `dagger_c1_noE4` with the
+pose head back on the 15 relative targets and no proprio masking
+(`--aux-targets relative --aux-mask 0`, `aux-weight` still 1), code
+`58bd4a5`, 14:50–16:46. Paired with `dagger_c1_noE4` (without E3 minus
+with):
+
+| Round | Without E4 | Without E4 and E3 | Only with E3 / only without | p | Loss difference [95%] |
+|---|---|---|---|---|---|
+| 0 | 0 | 0 | 0 / 0 | 1 | −1.01 [−2.07, +0.04] |
+| 1 | 26 | 6 | 22 / 2 | < 0.001 | +2.99 [+1.47, +4.48] |
+| 2 | 29 | 35 | 7 / 13 | 0.26 | −0.16 [−1.49, +1.18] |
+| 3 | 30 | 29 | 18 / 17 | 1.00 | +0.60 [−0.81, +2.00] |
+| 4 | 44 | 46 | 12 / 14 | 0.85 | −0.29 [−1.51, +0.94] |
+| 5 | 57 | 35 | 26 / 4 | < 0.001 | +1.58 [+0.37, +2.78] |
+| 6 | 65 | 43 | 26 / 4 | < 0.001 | +2.07 [+0.90, +3.22] |
+| 7 | 63 | 53 | 16 / 6 | 0.052 | +1.54 [+0.36, +2.71] |
+| 8 | 67 | 65 | 12 / 10 | 0.83 | +0.83 [−0.44, +2.13] |
+| 9 | 70 | 66 | 11 / 7 | 0.48 | +0.43 [−0.49, +1.37] |
+| 10 | 70 | 64 | 13 / 7 | 0.26 | +0.38 [−0.77, +1.54] |
+
+- **E3 speeds up learning.** Without it the student is far behind at
+  round 1 and in rounds 5–6 (p < 0.001 each, which survives Holm over
+  the 11 rounds). Most of the extra failures in rounds 5–7 are timeouts
+  (38, 30, 20 against 16, 8, 8).
+- **It may not change where the student ends up.** By rounds 8–10 the
+  gap is 2–6 points and not resolved. Rounds 6–10 average 58% against
+  67%. Median rotation error at contact over rounds 6–10: 5.9° against
+  5.4°.
+- **Neither E3 nor E4 explains the jump from `dagger_a1`.** With both
+  removed the student reaches 64–66% in rounds 8–10, against 19–25% for
+  `dagger_a1` in the same rounds. That gain lies in spatial softmax, no
+  shift, Oliver's depth input with GroupNorm + SiLU, and leaving no-frame
+  steps out of training (changes 1–7). `dagger_e2a` (spatial softmax and
+  no shift) was at 7% in round 2 against 35% here, which points to
+  changes 3–7 for the early climb; it stopped too early to say anything
+  about later rounds.
+
+**Leave out spatial softmax too** (`dagger_c1_noE4_noE3_stack`):
+`dagger_c1_noE4_noE3` with `--arch stack_pub` (`PublishedStyleStackNet`:
+the stack's flatten CNN, all four convs at stride 2, with changes 3–7:
+Oliver's depth input, GroupNorm + SiLU, SiLU heads, hold until the first
+frame). Code `58bd4a5` plus that arch (patch and files in the run's
+`code/`), 17:11–18:41. Paired with `dagger_c1_noE4_noE3` (stack minus
+spatial):
+
+| Round | `dagger_a1` | Spatial (no E3/E4) | Stack (no E3/E4) | Only spatial / only stack | p | Loss difference [95%] |
+|---|---|---|---|---|---|---|
+| 0 | 0 | 0 | 0 | 0 / 0 | 1 | +1.83 [+0.73, +2.90] |
+| 1 | 1 | 6 | 0 | 6 / 0 | 0.031 | +0.82 [−0.56, +2.27] |
+| 2 | 5 | 35 | 2 | 33 / 0 | < 0.001 | +5.44 [+3.83, +6.97] |
+| 3 | 19 | 29 | 6 | 25 / 2 | < 0.001 | +4.81 [+3.29, +6.35] |
+| 4 | 15 | 46 | 9 | 38 / 1 | < 0.001 | +6.29 [+4.80, +7.78] |
+| 5 | 16 | 35 | 12 | 26 / 3 | < 0.001 | +4.96 [+3.30, +6.65] |
+| 6 | 20 | 43 | 15 | 34 / 6 | < 0.001 | +4.65 [+3.12, +6.17] |
+| 7 | 16 | 53 | 14 | 43 / 4 | < 0.001 | +5.44 [+3.79, +7.09] |
+| 8 | 19 | 65 | 21 | 46 / 2 | < 0.001 | +5.81 [+4.28, +7.32] |
+| 9 | 21 | 66 | 20 | 48 / 2 | < 0.001 | +6.69 [+5.11, +8.23] |
+| 10 | 25 | 64 | 23 | 44 / 3 | < 0.001 | +6.19 [+4.54, +7.81] |
+
+- **Spatial softmax is the main winner.** Without it the student stays at
+  `dagger_a1`'s level: rounds 6–10 average 19% (`dagger_a1` 20%,
+  spatial 58%), and every round from 2 on is resolved (p < 0.001, which
+  survives Holm). These gaps are far larger than any plausible spread
+  between runs with the same config.
+- **It is also what fixed rotation.** Median rotation error at contact
+  over rounds 6–10: 15.4° for the stack, 14.5° for `dagger_a1`, 5.9° for
+  spatial. Without spatial softmax, 18–22 contacts per round fail on
+  rotation, against 7–10.
+- **Changes 3–7 do nothing on their own** (stack with them ≈ `dagger_a1`),
+  **but they help spatial softmax.** `dagger_e2a` is the spatial run
+  without changes 3–7 (otherwise the same config; it also trained
+  channels-last, which changes only rounding). Paired with the spatial
+  run: rounds 0–2 at 0, 0, 7 against 0, 6, 35 (round 2: 31 vs 3
+  discordant seeds, p < 0.001; loss +3.89 [+2.32, +5.48]). It stopped at
+  round 2, so whether they also raise the final level is not known.
+- **Not tested:** the shift with spatial softmax (`dagger_a1_noshift`,
+  without spatial softmax, showed nothing by round 3), and which of
+  changes 3–7 helps spatial softmax.
 
 ## References (new here; others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
 

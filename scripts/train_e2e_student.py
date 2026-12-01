@@ -141,10 +141,12 @@ def main():
     ap.add_argument("--workers", type=int, default=8,
                     help="rendering processes (results do not depend on it)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--arch", choices=("stack", "gru", "spatial", "spatial_pub"), default="stack",
+    ap.add_argument("--arch", choices=("stack", "gru", "spatial", "spatial_pub", "stack_pub"),
+                    default="stack",
                     help="frame-stack CNN; the same encoder with a GRU; the stack with "
                          "spatial-softmax keypoints; or that with the published student's "
-                         "input, GroupNorm + SiLU and hold-until-frame (dap.e2e_student.NETS)")
+                         "input, GroupNorm + SiLU and hold-until-frame; or the stack with "
+                         "those (dap.e2e_student.NETS)")
     ap.add_argument("--aux-weight", type=float, default=0.0,
                     help="weight of the auxiliary pose loss (stack or spatial; 0: off)")
     ap.add_argument("--aux-targets", choices=("relative", "world"), default="relative",

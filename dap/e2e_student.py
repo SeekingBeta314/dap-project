@@ -18,6 +18,9 @@ Three networks share the depth encoder: `StudentNet` (arch "stack", no
 memory), `SpatialSoftmaxNet` (arch "spatial", the stack with spatial-softmax
 keypoints instead of flatten) and `RecurrentStudentNet` (arch "gru", a GRU
 over the episode, trained on whole episodes from a zero state, as it runs).
+The published-style variants `PublishedStyleSpatialNet` ("spatial_pub") and
+`PublishedStyleStackNet` ("stack_pub") change the input, layers and
+hold-until-frame (section 7g).
 
     student = load_student("results/student/<run>/ckpt_round5.pt")
     student.reset()                  # at the start of every episode
@@ -211,6 +214,25 @@ class PublishedStyleSpatialNet(SpatialSoftmaxNet):
         return -F.max_pool2d(-x, self.POOL, self.POOL, ceil_mode=True)
 
 
+class PublishedStyleStackNet(StudentNet):
+    """The stack (flatten, all four convs at stride 2) with
+    PublishedStyleSpatialNet's input, layers and hold-until-frame: the
+    spatial_pub student without spatial softmax (docs/e2e_student_design.md,
+    section 7i, a leave-one-out probe)."""
+
+    arch = "stack_pub"
+    act_fn = nn.SiLU
+    hold_until_frame = True
+    FAR = PublishedStyleSpatialNet.FAR
+    normalize = PublishedStyleSpatialNet.normalize
+
+    def _make_cnn(self):
+        def conv(i, o, k, s):
+            return [nn.Conv2d(i, o, k, stride=s, padding=k // 2), nn.GroupNorm(4, o), nn.SiLU()]
+        return nn.Sequential(*conv(FRAME_STACK, 32, 5, 2), *conv(32, 64, 3, 2),
+                             *conv(64, 64, 3, 2), *conv(64, 64, 3, 2), nn.Flatten())
+
+
 def has_frame(depth):
     """(..., 3, H, W) stacks -> whether the newest frame has arrived (is not
     all zeros, as dap/student.py tests it)."""
@@ -261,7 +283,7 @@ class RecurrentStudentNet(_DepthEncoder):
 
 
 NETS = {"stack": StudentNet, "gru": RecurrentStudentNet, "spatial": SpatialSoftmaxNet,
-        "spatial_pub": PublishedStyleSpatialNet}
+        "spatial_pub": PublishedStyleSpatialNet, "stack_pub": PublishedStyleStackNet}
 POSE_DIM = 15
 
 
