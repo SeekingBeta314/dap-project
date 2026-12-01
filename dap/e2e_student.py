@@ -24,7 +24,9 @@ trained on whole episodes from a zero state, as it runs).
 """
 
 import gc
-import multiprocessing as mp
+import queue
+import threading
+import time
 
 import numpy as np
 import torch as th
@@ -35,6 +37,7 @@ from dap.camera import HeadCameraConfig
 from dap.envs.dap_env import FRAME_STACK, PRIVILEGED_DIM, PROPRIO_DIM, DapEnv
 
 EPS = 1e-8
+NO_LABEL = -2  # palm pixel count when the label is not rendered
 CLIP_OBS = 10.0  # as for the teacher's observations (dap.teacher)
 
 
@@ -232,7 +235,13 @@ def load_student(path):
 class VisibilityEnv(DapEnv):
     """The pixel env, also counting at every capture how many pixels of the
     partner palm the head camera sees (from the renderer's label image).
-    Ground truth for the error-by-phase diagnostic only, never an input."""
+    Ground truth for the error-by-phase diagnostic only, never an input.
+    With `palm_label=False` the label is not rendered (a quarter of the
+    collection time, **E**) and every count is NO_LABEL."""
+
+    def __init__(self, *args, palm_label=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.palm_label = palm_label
 
     def reset(self, **kwargs):
         self._palm_px = {}
@@ -241,13 +250,15 @@ class VisibilityEnv(DapEnv):
     def _advance_world(self):
         due = self.frames.due(self.t)
         super()._advance_world()
-        if due:  # the frame just pushed was rendered at these poses
+        if due and self.palm_label:  # the frame just pushed was rendered at these poses
             frame = self.frames.pending[-1][2][0]
             label = self.scene.render_label()
             self._palm_px[id(frame)] = int(np.sum(label == self.scene.palm_label()))
 
     def newest_palm_px(self):
         """Palm pixels in the newest delivered frame (-1 before the first)."""
+        if not self.palm_label:
+            return NO_LABEL
         return self._palm_px[id(self.stack[-1])] if self.stack else -1
 
 
@@ -290,57 +301,98 @@ def _episode(env, obs, info, teacher, net):
     return ep, env.reset()
 
 
-def _job(args):
-    """One collection job in a fresh process (see `collect`)."""
+def _segment(args, beat):
+    """Part of one collection job, in a fresh process (see `collect`): the
+    job's episodes (from `env.reset(seed=seed)`, whole episodes until
+    `n_steps` steps or `max_episodes`) from where the previous part stopped,
+    at most `seg_eps` of them. Returns (episodes, None) when the job is
+    done, else (episodes, the env's RNG state for the next part).
+
+    A job's episodes differ only through the env's RNG, which only resets
+    draw from (bank index, sensor and camera noise seeds; dap.envs.dap_env).
+    So restoring the RNG state from before the next reset continues the job
+    exactly as one process would (checked in tests/test_e2e_speed.py)."""
+    from dap.e2e_runner import lazy_bank
     from dap.teacher import load_teacher
 
-    bank, teacher_path, state, n_steps, max_episodes, seed = args
+    bank, teacher_path, state, n_steps, max_episodes, seg_eps, seed, rng_state, palm_label = args
     th.set_num_threads(1)
-    env = VisibilityEnv(obs_mode="pixels", bank=bank)
+    env = VisibilityEnv(obs_mode="pixels", bank=lazy_bank(bank), palm_label=palm_label)
+    # (Loaded here: a teacher pickled in the parent labelled up to 3e-5 differently, **E**.)
     teacher = load_teacher(teacher_path)
     net = None
     if state is not None:
         net = build_net(state["config"])
         net.load_state_dict(state["state_dict"])
         net.eval()
-    obs, info = env.reset(seed=seed)
+    if rng_state is None:
+        obs, info = env.reset(seed=seed)
+    else:
+        rng = np.random.Generator(getattr(np.random, rng_state["bit_generator"])())
+        rng.bit_generator.state = rng_state
+        env.np_random = rng
+        obs, info = env.reset()
     episodes, n = [], 0
-    while n < n_steps and len(episodes) < max_episodes:  # whole episodes
+    while n < n_steps and len(episodes) < max_episodes:
+        before = env.np_random.bit_generator.state  # = before the next reset (steps draw nothing)
         ep, (obs, info) = _episode(env, obs, info, teacher, net)
         gc.collect()  # old scenes sit in reference cycles (see `collect`)
         episodes.append(ep)
         n += len(ep["act"])
-    return episodes
+        beat.value = time.time()
+        if len(episodes) == seg_eps and n < n_steps and len(episodes) < max_episodes:
+            return episodes, before
+    return episodes, None
 
 
-def collect(n_steps, bank, teacher_path, net=None, workers=4, seed=0, job_steps=800,
-            job_episodes=40):
+def collect(n_steps, bank, teacher_path, net=None, workers=8, seed=0, job_steps=800,
+            job_episodes=40, palm_label=True):
     """About `n_steps` steps in whole episodes on the bank: teacher-driven
     when `net` is None, else driven by `net` (a CPU copy, deterministic).
-    Every step carries the frozen teacher's label.
+    Every step carries the frozen teacher's label. Returns the episodes in
+    job order (the same for any `workers`).
 
     Work is split into jobs of at most `job_steps` steps and `job_episodes`
-    episodes, each in a fresh process (`workers` at a time). Every reset
-    builds a new scene whose VTK renderer leaks GL resources, about 10 MB
-    even after gc (**E**, macOS). With several processes alive at once,
-    rendering blocked in the GPU driver for good once about 400-600 scenes
-    were outstanding, while one process alone ran 300. A process's leak
-    goes when it exits, so short-lived jobs keep it bounded (8 generations
-    of 4 x 40 resets ran clean, **E**)."""
+    episodes (job i seeded seed * 1000 + i). Every reset builds a new scene
+    whose VTK renderer leaks GPU resources until its process exits, and too
+    many leaked scenes alive at once deadlock the driver (dap.e2e_runner).
+    So each job runs in parts of at most SCENE_BUDGET // RENDER_SLOTS
+    episodes, each in a fresh process, the RNG state carried from one part
+    to the next (`_segment`): the same episodes as one process per job."""
+    from dap.e2e_runner import lazy_bank_path, run_jobs, scenes_per_job
+
     state = None
     if net is not None:
         state = dict(state_dict={k: v.detach().cpu() for k, v in net.state_dict().items()},
                      config=net.config())
+    lazy = str(lazy_bank_path(bank))
+    seg_eps = scenes_per_job()
     episodes, n, j = [], 0, 0
-    with mp.get_context("spawn").Pool(workers, maxtasksperchild=1) as pool:
-        while n < n_steps:  # short jobs (episode cap) can leave a remainder
-            k = -(-(n_steps - n) // job_steps)
-            jobs = [(str(bank), str(teacher_path), state, job_steps, job_episodes,
-                     seed * 1000 + j + i) for i in range(k)]
-            j += k
-            for part in pool.imap_unordered(_job, jobs):
-                episodes += part
-                n += sum(len(e["act"]) for e in part)
+    while n < n_steps:  # short jobs (episode cap) can leave a remainder
+        k = -(-(n_steps - n) // job_steps)
+        args = [(lazy, str(teacher_path), state, job_steps, job_episodes, seg_eps,
+                 seed * 1000 + j + i, None, palm_label) for i in range(k)]
+        job_of = list(range(k))
+        j += k
+
+        def follow(i, result):
+            eps, rng_state = result
+            if rng_state is None:
+                return None
+            a = args[i]
+            nxt = (*a[:3], a[3] - sum(len(e["act"]) for e in eps), a[4] - len(eps), a[5], a[6],
+                   rng_state, a[8])
+            args.append(nxt)
+            job_of.append(job_of[i])
+            return nxt
+
+        parts = {}
+        preload = ("dap.e2e_student", "dap.teacher", "stable_baselines3")
+        for i, (eps, _) in run_jobs(_segment, args, workers, follow=follow, preload=preload):
+            parts[i] = eps
+        for i in sorted(parts, key=lambda i: (job_of[i], i)):  # a job's parts in order
+            episodes += parts[i]
+            n += sum(len(e["act"]) for e in parts[i])
     return episodes
 
 
@@ -437,8 +489,28 @@ def _flatten(group):
     return (np.concatenate([np.arange(s, s + n) for s, n in group]), [n for _, n in group])
 
 
+def _prefetch(items, depth=2):
+    """Iterates `items` in a background thread, `depth` ahead (the batch
+    gathering overlaps the GPU step; the order and every value are kept)."""
+    q, end = queue.Queue(depth), object()
+
+    def run():
+        try:
+            for x in items:
+                q.put(x)
+            q.put(end)
+        except BaseException as e:  # noqa: BLE001  (re-raised below)
+            q.put(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    while (x := q.get()) is not end:
+        if isinstance(x, BaseException):
+            raise x
+        yield x
+
+
 def fit(net, data, epochs, batch_size=256, lr=3e-4, shift=(6, 10), device="cpu", seed=0,
-        aux_weight=0.0):
+        aux_weight=0.0, channels_last=False):
     """Refits `net` (continuing from its weights) on all of `data` by MSE to
     the teacher's labels, with random shifts. A recurrent net trains on
     whole episodes (batches of at least `batch_size` steps), each from a
@@ -446,41 +518,54 @@ def fit(net, data, epochs, batch_size=256, lr=3e-4, shift=(6, 10), device="cpu",
     MSE to the normalized `pose_targets`. Returns the last epoch's per-step
     squared action errors (mean over the 7 actions), palm pixel counts, and
     mean normalized pose error (nan without the pose loss), all augmented
-    as trained (the fit diagnostic)."""
+    as trained (the fit diagnostic). `channels_last` stores conv weights
+    and inputs channels-last: on MPS 1.26x faster, the same outputs, and
+    gradients within 1.5e-8 relative (summation order; **E**, 2026-11-30)."""
     net.to(device).train()
+    if channels_last:
+        net.to(memory_format=th.channels_last)
     opt = th.optim.Adam(net.parameters(), lr=lr)
     rng = np.random.default_rng(seed)
     gen = th.Generator().manual_seed(seed)
     err, px, aux = [], [], []
-    for ep in range(epochs):
-        if net.recurrent:
-            batches = _episode_batches(data, batch_size, rng)
-        else:
-            perm = rng.permutation(len(data))
-            batches = ((np.sort(perm[i:i + batch_size]), None)
-                       for i in range(0, len(perm), batch_size))
-        for ids, lengths in batches:
-            b = data.batch(ids)
-            depth = th.as_tensor(b["depth"]).to(device).float()
-            if shift:
-                depth = random_shift(depth, *shift, generator=gen, lengths=lengths)
-            proprio = th.as_tensor(b["proprio"]).to(device)
-            if aux_weight:
-                a, pose = net(depth, proprio, lengths, aux=True)
-                target = (th.as_tensor(pose_targets(b["priv"])).to(device) - net.aux_mean) / net.aux_std
-                pose_err = ((pose - target) ** 2).mean()
+
+    def batches():  # built in a background thread, in the same order (`_prefetch`)
+        for ep in range(epochs):
+            if net.recurrent:
+                groups = _episode_batches(data, batch_size, rng)
             else:
-                a = net(depth, proprio, lengths)
-            per = ((a - th.as_tensor(b["act"]).to(device)) ** 2).mean(dim=1)
-            loss = per.mean() + (aux_weight * pose_err if aux_weight else 0.0)
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
-            if ep == epochs - 1:
-                err.append(per.detach().cpu().numpy())
-                px.append(b["palm_px"])
+                perm = rng.permutation(len(data))
+                groups = ((np.sort(perm[i:i + batch_size]), None)
+                          for i in range(0, len(perm), batch_size))
+            for ids, lengths in groups:
+                b = data.batch(ids)
                 if aux_weight:
-                    aux.append(pose_err.item())
+                    b["pose"] = pose_targets(b["priv"])
+                yield ep, lengths, b
+
+    for ep, lengths, b in _prefetch(batches()):
+        depth = th.as_tensor(b["depth"]).to(device).float()
+        if shift:
+            depth = random_shift(depth, *shift, generator=gen, lengths=lengths)
+        if channels_last:
+            depth = depth.contiguous(memory_format=th.channels_last)
+        proprio = th.as_tensor(b["proprio"]).to(device)
+        if aux_weight:
+            a, pose = net(depth, proprio, lengths, aux=True)
+            target = (th.as_tensor(b["pose"]).to(device) - net.aux_mean) / net.aux_std
+            pose_err = ((pose - target) ** 2).mean()
+        else:
+            a = net(depth, proprio, lengths)
+        per = ((a - th.as_tensor(b["act"]).to(device)) ** 2).mean(dim=1)
+        loss = per.mean() + (aux_weight * pose_err if aux_weight else 0.0)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        if ep == epochs - 1:
+            err.append(per.detach().cpu().numpy())
+            px.append(b["palm_px"])
+            if aux_weight:
+                aux.append(pose_err.item())
     net.eval()
     if str(device).startswith("mps"):
         th.mps.empty_cache()  # cached blocks of every batch shape otherwise pile up
@@ -511,6 +596,10 @@ def phase_stats(prefix, err, palm_px, hidden_px):
     """Mean squared error overall and split by whether the partner palm is
     hidden (fewer than `hidden_px` pixels in the newest frame, or no frame
     yet) or visible."""
+    if len(palm_px) and np.all(palm_px == NO_LABEL):  # not rendered: no split
+        nan = float("nan")
+        return {f"{prefix}_mse": float(np.mean(err)), f"{prefix}_frac_hidden": nan,
+                f"{prefix}_mse_hidden": nan, f"{prefix}_mse_visible": nan}
     hidden = palm_px < hidden_px
     out = {f"{prefix}_mse": float(np.mean(err)) if len(err) else float("nan"),
            f"{prefix}_frac_hidden": float(np.mean(hidden)) if len(err) else float("nan")}

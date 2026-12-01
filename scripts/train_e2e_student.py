@@ -29,7 +29,6 @@ import json
 import sys
 import time
 from datetime import datetime
-from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +39,7 @@ sys.path.insert(0, str(ROOT))
 from dap.bank import provenance  # noqa: E402
 from dap.experiment import Condition, ExperimentConfig  # noqa: E402
 from dap.scoring import dap_loss  # noqa: E402
+from dap.e2e_runner import frozen_scenarios, run_ordered, scenes_per_job  # noqa: E402
 from dap.e2e_student import (Dataset, collect, fit, new_student, phase_stats,  # noqa: E402
                          pose_error, save_student)
 from scripts.train_teacher import _sha256  # noqa: E402
@@ -60,7 +60,7 @@ class _Recorder:
 
 
 def _eval_one(args):
-    ckpt, seed, n_val = args
+    ckpt, seed, n_val, frozen = args
     from dap.policy_eval import run_policy_trial
     from dap.e2e_student import load_student
 
@@ -68,10 +68,20 @@ def _eval_one(args):
     gc.collect()  # the previous trial's scene (dap.e2e_student.collect)
     cfg = ExperimentConfig(name="student_val", split="val", n_seeds=n_val)
     policy = _Recorder(load_student(ckpt))
-    row = run_policy_trial(cfg, Condition("student", 1.0), seed, policy).to_dict()
+    row = run_policy_trial(cfg, Condition("student", 1.0), seed, policy,
+                           frozen_scenario=frozen).to_dict()
     a = np.array([np.zeros(7), *policy.actions])  # the env starts from a zero action
     row["mean_action_change"] = float(np.mean(np.linalg.norm(np.diff(a, axis=0), axis=1)))
     return row
+
+
+def _eval_many(jobs, beat):
+    """Validation trials in one fresh process (dap.e2e_runner.run_jobs)."""
+    rows = []
+    for job in jobs:
+        rows.append(_eval_one(job))
+        beat.value = time.time()
+    return rows
 
 
 def _teacher_val(teacher):
@@ -84,10 +94,16 @@ def _teacher_val(teacher):
     return {r["seed"]: r for r in rows if str(r["checkpoint"]) == name}
 
 
-def validate(out, ckpt, k, seeds, workers, teacher_rows):
-    jobs = [(str(ckpt), s, len(seeds)) for s in seeds]
-    with get_context("spawn").Pool(workers) as pool:
-        rows = pool.map(_eval_one, jobs)
+def validate(out, ckpt, k, seeds, workers, teacher_rows, frozen):
+    """Scores `ckpt` on `seeds`, each trial on its frozen scenario
+    (dap.e2e_runner.frozen_scenarios: the same trial as sampling afresh),
+    in seed order."""
+    jobs = [(str(ckpt), s, len(seeds), frozen[s]) for s in seeds]
+    size = min(scenes_per_job(), -(-len(jobs) // workers))
+    chunks = [jobs[i:i + size] for i in range(0, len(jobs), size)]
+    rows = [r for part in run_ordered(_eval_many, chunks, workers,
+                                      preload=("dap.policy_eval", "dap.e2e_student"))
+            for r in part]
     with open(out / "val.jsonl", "a") as f:
         for r in rows:
             f.write(json.dumps(dict(r, round=k)) + "\n")
@@ -111,7 +127,8 @@ def main():
     ap.add_argument("--teacher", type=Path,
                     default=ROOT / "results" / "teacher" / "dagger_15" / "ckpt_dagger13")
     ap.add_argument("--bank", type=Path, default=ROOT / "banks" / "train_nominal_20000.pkl")
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=8,
+                    help="rendering processes (results do not depend on it)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--arch", choices=("stack", "gru"), default="stack",
                     help="frame-stack CNN, or the same encoder with a GRU (dap.e2e_student.NETS)")
@@ -131,6 +148,11 @@ def main():
     ap.add_argument("--hidden-px", type=int, default=20,
                     help="the palm counts as hidden below this many pixels (diagnostic only)")
     ap.add_argument("--val-seeds", type=int, default=100, help="validation seeds 0..N-1")
+    ap.add_argument("--no-palm-label", action="store_true",
+                    help="skip the palm label render (diagnostic only; faster collection; "
+                         "the hidden/visible splits become nan)")
+    ap.add_argument("--no-channels-last", action="store_true",
+                    help="train in the default memory layout (slower; see dap.e2e_student.fit)")
     ap.add_argument("--device", default="mps" if th.backends.mps.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -148,12 +170,15 @@ def main():
         raise SystemExit("--aux-weight needs --arch stack")
     shift = tuple(args.shift) if any(args.shift) else None
     teacher_rows = _teacher_val(args.teacher)
+    frozen = frozen_scenarios(ExperimentConfig(name="student_val", split="val").scenario, "val",
+                              range(args.val_seeds), args.workers)
     data = Dataset(args.cap)
     net = None
     for k in range(args.rounds + 1):
         t0 = time.perf_counter()
         episodes = collect(args.warm_steps if k == 0 else args.round_steps, args.bank,
-                           args.teacher, net, args.workers, seed=args.seed * 100 + k)
+                           args.teacher, net, args.workers, seed=args.seed * 100 + k,
+                           palm_label=not args.no_palm_label)
         t_collect = time.perf_counter() - t0
         stats = dict(round=k, episodes=len(episodes),
                      rollout_success=float(np.mean([e["success"] for e in episodes])),
@@ -173,7 +198,7 @@ def main():
         t1 = time.perf_counter()
         err, px, pose = fit(net, data, args.warm_epochs if k == 0 else args.epochs,
                             args.batch_size, args.lr, shift, args.device, seed=args.seed + k,
-                            aux_weight=args.aux_weight)
+                            aux_weight=args.aux_weight, channels_last=not args.no_channels_last)
         t_fit = time.perf_counter() - t1
         stats.update(phase_stats("fit", err, px, args.hidden_px))
         if args.aux_weight:
@@ -183,7 +208,7 @@ def main():
         save_student(net, ckpt)
         t2 = time.perf_counter()
         stats.update(validate(out, ckpt, k, range(args.val_seeds), args.workers,
-                              teacher_rows))
+                              teacher_rows, frozen))
         stats.update(t_collect=t_collect, t_fit=t_fit, t_val=time.perf_counter() - t2)
         with open(out / "rounds.jsonl", "a") as f:
             f.write(json.dumps(stats) + "\n")

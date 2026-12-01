@@ -212,6 +212,84 @@ For scale, Agarwal et al. used 6M student samples, about 6 h (Appendix C,
 and the teacher converged on 645k, so it may be enough. It is checked
 round by round.
 
+**A faster pipeline, the same results** (**E**, 2026-11-30, M3 Pro;
+`dap/e2e_runner.py`, `tests/test_e2e_speed.py`). Nothing a run computes
+changed; only how the work is scheduled.
+- **The leak, pinned down.** The hang depends on leaked scenes alive at
+  once over all processes: 8 processes × 20 scenes ran, 8 × 40 hung. Each
+  rendering process now holds one of 8 machine-wide slots (lock files
+  under `~/.cache/dap_render_slots`, freed when it exits) and builds at
+  most 160 / 8 = 20 scenes. Runs started side by side share the slots, so
+  two runs can no longer hang the driver together (only processes started
+  through `dap.e2e_runner` take slots).
+- **Collection** keeps the same jobs (800 steps or 40 episodes, seeded
+  `seed * 1000 + i`) but runs each in parts of at most 20 episodes, each
+  in a fresh process. The env's RNG is drawn only at reset, so a part
+  resumes the job exactly by restoring the RNG state from before the next
+  reset. Old and new collection gave the same 254 episodes, every field
+  bit-identical, on 8k student-driven steps. Episodes now come back in job
+  order, the same for any number of workers. The old code returned them in
+  completion order, so a run could not be repeated exactly.
+- Spare processes do their imports while others work, and a bank copy
+  pickled per scenario loads only the scenarios used. 8 workers was the
+  fastest setting (225 steps/s, against 202 at 10). A job that stops
+  reporting progress for 5 min is killed and rerun.
+- `--no-palm-label` skips the palm label render, which is diagnostic only
+  and costs as much as the depth render (about a quarter of a worker's
+  time). The hidden/visible splits are then nan. It is off by default.
+- **Validation and the check** replay frozen scenarios
+  (`dap.e2e_runner.frozen_scenarios`, cached under `results/cache/` and
+  keyed by the scenario code's hash). A trial takes 0.5 s instead of 2 s.
+  The rows matched `dagger_a1`'s stored round-15 validation (100 rows) and
+  its stored check (800 rows) in every field but wall-clock timings. The
+  check reuses the teacher, `servo_depth` and `servo_gt_cam` rows while
+  nothing they depend on has changed (`--fresh-baselines` reruns them).
+  Its bootstrap intervals now come from rows in a fixed order; before,
+  they depended on completion order.
+- **The refit** gathers batches in a background thread (the same batches
+  in the same order; weights bit-identical to before, on CPU and MPS).
+  By default it also trains channels-last (`--no-channels-last` turns this
+  off): the outputs are the same and gradients differ by 1.5e-8 relative
+  (summation order), and it is 1.19× faster in `fit`. The refit is
+  GPU-bound at about 2.5k samples/s, so it gains least.
+
+| Part | Before | Now |
+|---|---|---|
+| Collection | 91–120 steps/s (4 workers) | 156–191 steps/s; 191–225 without the palm label |
+| Refit (`fit`, MPS) | 2135 samples/s | 2530 samples/s |
+| Validation, 100 trials | about 50 s | 18 s (plus 34 s once, to freeze the seeds) |
+| Check, 800 trials | 328 s | 197 s the first time; 44 s while the baselines are cached |
+| Short run, end to end (2 rounds of 15k steps, 4 + 2 epochs, aux loss) | 509 s | 280 s; 247 s without the palm label |
+
+Round 0 of the short runs collected the same data (639 episodes, 15,456
+steps, the same rollout success). The refits then differ, because the old
+code fed episodes in completion order. Also, the network's initial weights
+come from torch's unseeded global RNG (`new_student`), so no two runs of
+either version match exactly.
+
+**What did not help** (**E**, same day). The refit is bound by MPS's
+convolution kernels: forward plus backward is about 90 ms per batch of
+256 on the GPU, against about 10 ms of dispatch overhead.
+- `torch.compile`: 2,786 samples/s, against 2,878 eager.
+- Gradients by unfold and matmul instead of the native backward: slower on
+  3 of the 4 conv layers.
+- Splitting each batch with the CPU: the CPU trains at 395 samples/s, so
+  at most about 10% more.
+- Mixed precision: 1.2× faster, but it changes gradients by 1.5–4%, so it
+  is not used.
+- Apple's MLX (0.32.5): 2,251 samples/s for the same training step, 2,430
+  with `mx.compile`, against 2,880 for PyTorch on MPS. Its conv gradients
+  were as accurate as PyTorch's (both 1.5e-4 from a float64 reference).
+  That float32 error also puts channels-last's 1.5e-8 difference far below
+  float32's own.
+- Two short runs side by side: 493 s, against 560 s one after the other
+  (1.14×). Both spent most of their time collecting, which shares the 8
+  render slots.
+
+Anything several times faster has to change what is computed: fewer or
+cheaper renders, smaller images, fewer epochs, or another training
+backend. Those are experiment choices, not speedups.
+
 ## 4. Diagnostics, recorded every round
 
 - **Gap:** the student's MSE to the teacher on its own new states, before
