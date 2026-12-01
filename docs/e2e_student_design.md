@@ -3,7 +3,8 @@
 Status: approved and built 2026-11-23 (`dap/e2e_student.py`,
 `scripts/train_e2e_student.py`, `tests/test_e2e_student.py`); three runs
 made and the selected round checked on validation seeds 100–299 (sections
-5b–5e). Labels as in `docs/setup.md`:
+5b–5e). Its failures are broken down in section 5f. Section 7 proposes the
+next runs (2026-11-30, not yet approved). Labels as in `docs/setup.md`:
 - **V:** verified in the paper or code.
 - **E:** measured here.
 - **Ours:** our choice.
@@ -458,6 +459,56 @@ the evaluation seeds are untouched.
   teacher's bar check on the same seeds exactly (section 2b of
   `docs/teacher_design.md`), so the trials are deterministic per seed.
 
+## 5f. Where the check's failures are (same trials, **E**)
+
+From `results/student_check/dagger_a1_ckpt_round15/trials.jsonl`, using
+the ground-truth fields of `dap/scoring.py`. Validation seeds 100–299.
+
+**Palm position is mostly fine.**
+- The palms touch in 128 of 200 trials (teacher 187).
+- At contact, the median in-plane offset is 2.6 cm. That matches
+  `servo_gt_cam` (2.6 cm) but is twice the teacher's (1.2 cm).
+
+**Most rotation failures are finger roll.** 54 contacts failed on rotation
+(`rot_err` > 15°). Split into the two parts of the rotation:
+
+| Part over 15° | Contacts |
+|---|---|
+| `finger_err` only | 38 |
+| `angle_err` (palm normal) only | 2 |
+| both | 7 |
+| neither alone (combined over 15°) | 7 |
+
+The teacher has one such contact (finger only).
+
+**The roll errors are imprecise, not flipped.**
+- On those 54 contacts, `finger_err` has quartiles of 16.4°, 21.7° and
+  44.6°, and a 90th percentile of 66.8°.
+- Only 3 exceed 90°.
+- So the student is not confusing the finger direction's sign; it reads
+  the roll too coarsely.
+
+**72 trials never make a valid contact:** 47 collisions and 25 timeouts.
+- **Collisions:**
+  - In 24, a non-palm pair penetrates (`min_arm_dist` < 0: our arm or
+    hand against the partner's, palm pair excluded).
+  - In the other 23, the palm boxes overlap without a valid contact:
+    edge-on, from the side or from behind.
+  - At closest approach the collisions are a median 35.3° off in rotation.
+- **Timeouts:** they hover a median 3.9 cm from the partner palm, at 16.2°.
+
+**Ceiling.** Fixing roll on the contacts alone would lift success to at
+most 64%. The other 36 points are approach failures, and rotation probably
+contributes to those too.
+
+**Figure:** `results/figures/hand_and_finger_failures.png`, made by
+`results/figures/hand_figure.py`. Both are gitignored, and the script uses
+training scenarios only. Panels:
+- the hand rendered in Drake, the required meeting, and the roll error;
+- the student's view of the partner hand;
+- the MSE averaging failure mode;
+- this breakdown.
+
 ## 6. Decisions for the team
 
 1. **Approve the design:** the capped aggregated DAgger, the frame-stack
@@ -468,6 +519,151 @@ the evaluation seeds are untouched.
 3. **Memory:** start with the stack (proposed), or with the GRU given the
    precedents? The stack is cheaper to build. The GRU is likely needed for
    occlusion.
+4. **The next runs (section 7):** proposed 2026-11-30, not yet approved.
+
+## 7. Proposal: the next runs (2026-11-30, not approved)
+
+### 7a. What the published student and section 5f suggest
+
+**The published student's development runs.** All on validation seeds,
+from `docs/perception_results/training/student/selection.json`:
+- **A pose bottleneck alone does not help.** The whole-image pose student
+  (CNN → 12 partner values → frozen teacher) scored 22/64 on seeds 300–363
+  and 24/64 on 400–463, about the same as this student's 37%. The seeds
+  and teachers differ, so this is not a paired comparison.
+- **Structured perception does help.** A heatmap, a calibrated camera ray,
+  a crop around the palm and a finger-sign classifier scored 39/64, then
+  47/64 after one DAgger round.
+- **Its first failure was finger flips.** Its first whole-image model
+  scored 2/64. On its training rollouts the median finger error was 54.5°
+  and the 80th percentile 127.3° (`initial_diagnostic.json`).
+- **Ours is different.** Our roll errors are mostly 15–45° (5f), so a sign
+  classifier is not our fix.
+
+**Facts that bear on roll:**
+- **The hand.**
+  - It is welded to `iiwa_link_7` by a translation only (`dap/scene.py`),
+    so the palm normal is link 7's axis and the fingers lie along its x
+    axis.
+  - Joint A7 rolls the fingers about the normal: ±175°, up to 180°/s
+    (`docs/setup.md` section 2, **V**).
+- **The meeting roll is not sampled.** It falls out of a 14-joint IK
+  started from random joint configurations (`dap/feasibility.py`). Finger
+  directions differ by up to 179° between scenarios (`docs/setup.md`,
+  **E**).
+- **The partner hand is small in the image.**
+  - At 1.5 m the palm plus finger plate (18×12 cm) spans about 13×9 px at
+    212×120 (fx = 108.2 px). This is a geometric estimate. The palm alone
+    is about 60 px, consistent with `docs/setup.md`'s 950 px at 848×480.
+  - A 15° roll moves the finger end about 1.7 px.
+  - `servo_depth`'s plate fit flips the finger sign on 15% of its fixes
+    (`docs/setup.md`).
+
+**Our own choices that may work against us:**
+- **The random shift** (6, 10) px is ±3.2° × ±5.3°, about ±9 cm sideways
+  at 1 m. The camera is fixed relative to our base, so absolute image
+  position encodes where the partner is, and the shift blurs it. This
+  should cost position more than roll.
+- **Flatten plus dense layer.**
+  - The palm falls in one or two cells of the final 8×14 map.
+  - After flattening, no weights are shared between image locations, so
+    roll has to be learned separately at each place.
+- **The pose loss targets** (relative position and `R_err`) are taken
+  relative to our own palm. Predicting them needs arm state, which lets
+  the pose head lean on it.
+- **The inputs include our palm pose, `t` and `prev_action`.** These are
+  the inputs through which a network can copy the expert's correlations
+  instead of reading the image (de Haan et al. 2019; Wen et al. 2020).
+- **Round 0 is the teacher alone**, which succeeds 93% of the time, so the
+  first data cover a narrow set of states. The published student's first
+  data also include 768 rollouts of a weaker IK-goal depth policy.
+
+**What the literature supports.** Checked against the papers' text on
+2026-11-30 unless marked (references below):
+- **No plain ViT from scratch.** Diffusion Policy's Table 5: ViT-B/16 from
+  scratch 22%, ResNet-18 from scratch 94% (**V**). The ViT paper finds ViTs
+  "a few percentage points below ResNets" on ImageNet without strong
+  regularization, and hybrids "slightly outperform ViT at small
+  computational budgets" (**V**).
+- **CNN plus attention over its feature map has strong precedents:**
+  - DETR's learned object queries (**V**);
+  - CLIP's attention pooling (**V**);
+  - ACT's ResNet-18 feature tokens with a 2-D sinusoidal position
+    embedding (**V**; its decoder queries are fixed, not learned);
+  - LocoTransformer on depth plus proprioception (**V**).
+
+  **But no paper here isolates a gain in in-distribution precision.**
+  - ACT never ablates its image encoder.
+  - RT-1 has no ablation without TokenLearner and credits it only with a
+    2.4× speedup.
+  - LocoTransformer's gains are in generalization. On its training
+    environment, plain concatenation "performs as well" (**V**).
+- **Spatial softmax is the established default.** It is a per-channel
+  soft-argmax (Levine et al. 2016), used in robomimic and Diffusion Policy
+  (**V** for Diffusion Policy; the others checked at abstract level). One
+  pooling comparison found it best on average among standard choices
+  ("The Temporal Trap"; abstract level, numbers not checked).
+
+### 7b. Protocol for every run (Ours)
+
+- **Everything as in `dagger_a1` except the change under test:**
+  - bank `banks/train_nominal_20000.pkl` (sha256 62136bc9…);
+  - teacher `results/teacher/dagger_15/ckpt_dagger13`;
+  - round 0: 30k steps, 20 epochs;
+  - 15 rounds of 30k steps, 5 epochs each;
+  - dataset cap 150k steps;
+  - Adam 3e-4, batch 256, pose-loss weight 1.0.
+- **Selection:** the rule set before the earlier runs (success, then mean
+  loss) on validation seeds 0–99.
+- **Check:** the selected round on 100–299 with
+  `scripts/check_e2e_student.py`. Compare it with `dagger_a1` round 15 on
+  the same seeds: exact McNemar on success, paired bootstrap on loss.
+- **What 200 seeds can show:** differences below roughly 10 points are
+  unlikely to be resolved. This is a rough estimate, not a power
+  calculation.
+- **Sequential adoption:** a change that wins on seeds 0–99 is kept for the
+  next run.
+- **Cost:** about 2.5 h per run on the Mac (`dagger_a1` ran 03:40–06:10,
+  **E**).
+- **Evaluation seeds stay untouched.**
+
+### 7c. Runs, in order
+
+| # | Change | What it targets | Prediction |
+|---|---|---|---|
+| E1 | No random shift (`--shift 0 0`, no code change). Try ±1 px (about 0.5°) only if E1 overfits. | absolute image location | fewer collisions and timeouts; little change in roll |
+| E2a | Spatial softmax on the last conv layer instead of flatten plus dense: 2 coordinates per channel (64 channels, Ours) | location; roll from keypoints at the finger and wrist ends | cheap, established default |
+| E2b | Keep conv 1–2 (stride 4: a 30×53×64 grid), add a 2-D sinusoidal position encoding, then 4–8 learned queries (Ours) cross-attend over the grid; the pooled vectors plus arm state feed the action MLP | a learned crop, and one roll reader shared across the image | precedents support robustness more than precision |
+| E3 | The pose head reads image features plus arm state, zeroed after normalization on 35% of samples (the published student's rate; Ours). Targets become the 12 world-frame partner values (position, velocity, normal, finger axis). The action head is unchanged. | stop "the partner is wherever my hand is heading" | the image features must carry the partner pose |
+| E4 | Round 0 mixes three kinds of driver: the teacher; the teacher with noise on its executed actions while its clean actions are stored as labels (DART, Laskey et al. 2017; noise scale Ours); and early checkpoints of `dagger_s1`/`dagger_a1`. The 30k budget stays the same. | states off the teacher's path | earlier recovery |
+
+**Order:**
+1. E1.
+2. E2a, then E2b.
+3. E3 and E4 together, since both target states the student has never
+   seen. A full factorial costs too much at 2.5 h per run.
+
+**Watch overfitting** in E1 and E2. In round 15, `dagger_a1`'s action
+error on its training data was 0.077, against 0.165 on its own new states
+(section 5d).
+
+**Possible later options:**
+- drop `prev_action` and `t` from the student's input (Wen et al. 2020);
+- store frames with the published student's 2×2 nearest-return pooling if
+  memory binds (`dagger_a1` reached 9.1 GB at 124k steps).
+
+### 7d. Questions for the team
+
+1. **Approve the runs and their order** (7c).
+2. **What is this student for?** Is it a comparison method next to the
+   published student, or a contender? That decides whether it ever gets
+   its one run on evaluation seeds.
+3. **Should the meeting roll be conventional?** A scenario mode with a
+   narrow roll band would be a new option; the presets stay unchanged.
+   Human daps settle the roll by convention.
+4. **Should we model camera calibration error?** It needs a sourced
+   magnitude first. Today the camera is placed exactly, and both students
+   rely on that exact view.
 
 ## References (new here; others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
 
@@ -477,5 +673,28 @@ the evaluation seeds are untouched.
 - Zhuang et al. Robot parkour learning. CoRL 2023, arXiv:2309.05665; code ZiwenZhuang/parkour.
 - Cheng, Shi, Agarwal, Pathak. Extreme parkour with legged robots. arXiv:2309.14341; code chengxuxin/extreme-parkour.
 - Codevilla, Santana, López, Gaidon. Exploring the limitations of behavior cloning for autonomous driving. ICCV 2019, arXiv:1904.08980.
-- Wen, Lin, Darrell, Jayaraman. Fighting copycat agents in behavioral cloning from observation histories. NeurIPS 2020, arXiv:2010.14876.
+- Wen, Lin, Darrell, Jayaraman, Gao. Fighting copycat agents in behavioral cloning from observation histories. NeurIPS 2020, arXiv:2010.14876.
 - Yarats, Fergus, Lazaric, Pinto. Mastering visual continuous control: improved data-augmented reinforcement learning (DrQ-v2). arXiv:2107.09645.
+
+Added for section 7 on 2026-11-30.
+- **Read in the paper's text:** Dosovitskiy et al.; Chi et al.; Carion et
+  al.; Radford et al.; Jaegle et al.; Jaderberg et al. (partly from a
+  summary of the text); Zhao et al.; Yang et al.; Brohan et al.
+- **Checked at abstract level only:** the rest.
+
+- Dosovitskiy et al. An image is worth 16x16 words: transformers for image recognition at scale. ICLR 2021, arXiv:2010.11929.
+- Chi et al. Diffusion policy: visuomotor policy learning via action diffusion. RSS 2023 / IJRR, arXiv:2303.04137 (section 5.4, Table 5 of the IJRR version).
+- Carion et al. End-to-end object detection with transformers (DETR). arXiv:2005.12872.
+- Radford et al. Learning transferable visual models from natural language supervision (CLIP). arXiv:2103.00020 (section 2.4).
+- Jaegle et al. Perceiver: general perception with iterative attention. arXiv:2103.03206.
+- Jaderberg, Simonyan, Zisserman, Kavukcuoglu. Spatial transformer networks. NeurIPS 2015, arXiv:1506.02025.
+- Zhao, Kumar, Levine, Finn. Learning fine-grained bimanual manipulation with low-cost hardware (ACT). arXiv:2304.13705.
+- Yang, Zhang, Hansen, Xu, Wang. Learning vision-guided quadrupedal locomotion end-to-end with cross-modal transformers. ICLR 2022, arXiv:2107.03996.
+- Brohan et al. RT-1: robotics transformer for real-world control at scale. arXiv:2212.06817 (Table 13, section 5.1).
+- Ryoo, Piergiovanni, Arnab, Dehghani, Angelova. TokenLearner: what can 8 learned tokens do for images and videos? NeurIPS 2021, arXiv:2106.11297.
+- Levine, Finn, Darrell, Abbeel. End-to-end training of deep visuomotor policies. JMLR 17(39), 2016, arXiv:1504.00702.
+- Mandlekar et al. What matters in learning from offline human demonstrations for robot manipulation (robomimic). CoRL 2021, arXiv:2108.03298.
+- Laskey, Lee, Fox, Dragan, Goldberg. DART: noise injection for robust imitation learning. CoRL 2017, arXiv:1703.09327.
+- de Haan, Jayaraman, Levine. Causal confusion in imitation learning. NeurIPS 2019, arXiv:1905.11979.
+- Tsagkas, Sochopoulos, Danier, Vijayakumar, Kouris, Mac Aodha, Lu. Attentive feature aggregation or: how policies learn to stop worrying about robustness and attend to task-relevant visual cues. arXiv:2511.10762.
+- Tsagkas, Sochopoulos, Danier, Lu, Mac Aodha. The temporal trap: entanglement in pre-trained visual representations for visuomotor policy learning. arXiv:2502.03270.
