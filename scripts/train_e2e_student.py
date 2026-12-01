@@ -1,0 +1,197 @@
+"""Train the depth student by DAgger toward the frozen teacher
+(docs/e2e_student_design.md).
+
+    python scripts/train_e2e_student.py --name s1 --rounds 15 --workers 4
+    python scripts/train_e2e_student.py --name g1 --arch gru    # the same, with a GRU
+    python scripts/train_e2e_student.py --name a1 --aux-weight 1   # with the pose loss
+
+Round 0 is the teacher driving (--warm-steps steps, fitted for
+--warm-epochs); each later round the student drives for --round-steps steps,
+the teacher labels them, and the student is refitted on the whole capped
+dataset for --epochs. After every round the student is checkpointed and
+scored by dap.policy_eval on VALIDATION seeds 0..N-1 (selection: success,
+then mean loss); evaluation seeds are never touched here.
+
+Writes results/student/<name>/: config.json (arguments, git commit, bank
+SHA-256), rounds.jsonl (per round: gap = the pre-refit student's squared
+error to the teacher on its own new states; fit = the last epoch's training
+error over the dataset; each split by whether the partner palm is hidden in
+the newest frame; with --aux-weight, the pose head's normalized error on the
+new states before refitting (gap_pose_mse) and in training (fit_pose_mse);
+rollout outcomes; dataset size; timings), ckpt_round<k>.pt,
+and val.jsonl (one row per validation trial, with the round and the mean
+|a_t - a_t-1|; not a harness score).
+"""
+
+import argparse
+import gc
+import json
+import sys
+import time
+from datetime import datetime
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+import torch as th
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from dap.bank import provenance  # noqa: E402
+from dap.experiment import Condition, ExperimentConfig  # noqa: E402
+from dap.scoring import dap_loss  # noqa: E402
+from dap.e2e_student import (Dataset, collect, fit, new_student, phase_stats,  # noqa: E402
+                         pose_error, save_student)
+from scripts.train_teacher import _sha256  # noqa: E402
+
+
+class _Recorder:
+    """Passes the student through and keeps its actions (for smoothness)."""
+
+    obs_mode = "pixels"
+
+    def __init__(self, student):
+        self.student, self.actions = student, []
+
+    def __call__(self, obs):
+        a = self.student(obs)
+        self.actions.append(a)
+        return a
+
+
+def _eval_one(args):
+    ckpt, seed, n_val = args
+    from dap.policy_eval import run_policy_trial
+    from dap.e2e_student import load_student
+
+    th.set_num_threads(1)
+    gc.collect()  # the previous trial's scene (dap.e2e_student.collect)
+    cfg = ExperimentConfig(name="student_val", split="val", n_seeds=n_val)
+    policy = _Recorder(load_student(ckpt))
+    row = run_policy_trial(cfg, Condition("student", 1.0), seed, policy).to_dict()
+    a = np.array([np.zeros(7), *policy.actions])  # the env starts from a zero action
+    row["mean_action_change"] = float(np.mean(np.linalg.norm(np.diff(a, axis=0), axis=1)))
+    return row
+
+
+def _teacher_val(teacher):
+    """The teacher's own validation rows, by seed (from its training run)."""
+    path = Path(teacher).parent / "val.jsonl"
+    name = Path(teacher).name.removeprefix("ckpt_")
+    if not path.exists():
+        return {}
+    rows = [json.loads(line) for line in open(path)]
+    return {r["seed"]: r for r in rows if str(r["checkpoint"]) == name}
+
+
+def validate(out, ckpt, k, seeds, workers, teacher_rows):
+    jobs = [(str(ckpt), s, len(seeds)) for s in seeds]
+    with get_context("spawn").Pool(workers) as pool:
+        rows = pool.map(_eval_one, jobs)
+    with open(out / "val.jsonl", "a") as f:
+        for r in rows:
+            f.write(json.dumps(dict(r, round=k)) + "\n")
+    table = {key: np.array([r[key] for r in rows]) for key in rows[0]}
+    stats = dict(val_success=float(np.mean(table["success"])),
+                 val_loss=float(np.nanmean(dap_loss(table))),
+                 val_mean_action_change=float(np.mean(table["mean_action_change"])))
+    for o in ("contact", "collision", "timeout"):
+        stats[f"val_frac_{o}"] = float(np.mean(table["outcome"] == o))
+    paired = [(teacher_rows[r["seed"]]["success"], r["success"]) for r in rows
+              if r["seed"] in teacher_rows]
+    if paired:  # discordant pairs against the teacher on the same seeds
+        stats["val_only_teacher"] = sum(t and not s for t, s in paired)
+        stats["val_only_student"] = sum(s and not t for t, s in paired)
+    return stats
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--teacher", type=Path,
+                    default=ROOT / "results" / "teacher" / "dagger_15" / "ckpt_dagger13")
+    ap.add_argument("--bank", type=Path, default=ROOT / "banks" / "train_nominal_20000.pkl")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--arch", choices=("stack", "gru"), default="stack",
+                    help="frame-stack CNN, or the same encoder with a GRU (dap.e2e_student.NETS)")
+    ap.add_argument("--aux-weight", type=float, default=0.0,
+                    help="weight of the auxiliary pose loss (stack only; 0: off)")
+    ap.add_argument("--warm-steps", type=int, default=30_000, help="round 0, teacher-driven")
+    ap.add_argument("--warm-epochs", type=int, default=20)
+    ap.add_argument("--rounds", type=int, default=15, help="student-driven rounds after round 0")
+    ap.add_argument("--round-steps", type=int, default=30_000)
+    ap.add_argument("--epochs", type=int, default=5, help="epochs over the dataset per round")
+    ap.add_argument("--batch-size", type=int, default=256,
+                    help="steps per batch (gru: whole episodes, at least this many steps)")
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--cap", type=int, default=150_000, help="dataset cap in steps")
+    ap.add_argument("--shift", type=int, nargs=2, default=(6, 10), metavar=("PAD_H", "PAD_W"),
+                    help="random shift padding in px (0 0: none)")
+    ap.add_argument("--hidden-px", type=int, default=20,
+                    help="the palm counts as hidden below this many pixels (diagnostic only)")
+    ap.add_argument("--val-seeds", type=int, default=100, help="validation seeds 0..N-1")
+    ap.add_argument("--device", default="mps" if th.backends.mps.is_available() else "cpu")
+    args = ap.parse_args()
+
+    out = ROOT / "results" / "student" / args.name
+    if out.exists():
+        raise SystemExit(f"{out} exists; pick another --name")
+    out.mkdir(parents=True)
+    meta = dict(args={k: str(v) for k, v in vars(args).items()}, provenance=provenance(),
+                bank_sha256=_sha256(args.bank),
+                started=datetime.now().isoformat(timespec="seconds"))
+    (out / "config.json").write_text(json.dumps(meta, indent=2))
+    print(f"bank sha256 {meta['bank_sha256']}", flush=True)
+
+    if args.aux_weight and args.arch != "stack":
+        raise SystemExit("--aux-weight needs --arch stack")
+    shift = tuple(args.shift) if any(args.shift) else None
+    teacher_rows = _teacher_val(args.teacher)
+    data = Dataset(args.cap)
+    net = None
+    for k in range(args.rounds + 1):
+        t0 = time.perf_counter()
+        episodes = collect(args.warm_steps if k == 0 else args.round_steps, args.bank,
+                           args.teacher, net, args.workers, seed=args.seed * 100 + k)
+        t_collect = time.perf_counter() - t0
+        stats = dict(round=k, episodes=len(episodes),
+                     rollout_success=float(np.mean([e["success"] for e in episodes])),
+                     rollout_collision=float(np.mean([e["outcome"] == "collision"
+                                                      for e in episodes])))
+        if k > 0:  # the student drove: its error to the teacher on its own states
+            err = np.concatenate([((e["drove"] - e["act"]) ** 2).mean(1) for e in episodes])
+            px = np.concatenate([e["palm_px"] for e in episodes])
+            stats.update(phase_stats("gap", err, px, args.hidden_px))
+        stats["dropped_rounds"] = data.add(k, episodes)
+        del episodes
+        if net is None:
+            net = new_student(data, args.arch, aux=args.aux_weight > 0)
+            stats["params"] = sum(p.numel() for p in net.parameters())
+        elif args.aux_weight:  # pose error on the student's own new states
+            stats["gap_pose_mse"] = pose_error(net, data, device=args.device)
+        t1 = time.perf_counter()
+        err, px, pose = fit(net, data, args.warm_epochs if k == 0 else args.epochs,
+                            args.batch_size, args.lr, shift, args.device, seed=args.seed + k,
+                            aux_weight=args.aux_weight)
+        t_fit = time.perf_counter() - t1
+        stats.update(phase_stats("fit", err, px, args.hidden_px))
+        if args.aux_weight:
+            stats["fit_pose_mse"] = pose
+        stats.update(n=len(data), dataset_gb=data.nbytes() / 1e9)
+        ckpt = out / f"ckpt_round{k}.pt"
+        save_student(net, ckpt)
+        t2 = time.perf_counter()
+        stats.update(validate(out, ckpt, k, range(args.val_seeds), args.workers,
+                              teacher_rows))
+        stats.update(t_collect=t_collect, t_fit=t_fit, t_val=time.perf_counter() - t2)
+        with open(out / "rounds.jsonl", "a") as f:
+            f.write(json.dumps(stats) + "\n")
+        print(f"round {k}: " + ", ".join(
+            f"{key} {v:.4g}" if isinstance(v, float) else f"{key} {v}"
+            for key, v in stats.items()), flush=True)
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main()
