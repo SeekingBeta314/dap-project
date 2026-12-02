@@ -237,8 +237,10 @@ epoch.
   size. Source: each run's `rounds.jsonl`.
 - **Not counted:**
   - teacher training, for both methods;
-  - the published pipeline's discarded fits of its other architecture
-    (`pose`, `warm`, `finalwarm`, `round1`, `round2`);
+  - the published pipeline's fits of its other ("global") architecture,
+    which lost selection (`pose`, `warm`, `finalwarm`, `round1`,
+    `round2`). None of their weights are in the released model. The
+    runner-up is archived as `runner_up.pt`;
   - the work in the earlier students whose visits make up its datasets 3
     and 4. The released model never trained on dataset 4 (23,747 steps).
 - **Collected steps for the end-to-end runs** are approximate: about 30k
