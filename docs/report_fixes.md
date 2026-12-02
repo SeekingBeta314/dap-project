@@ -1,9 +1,9 @@
 # Report fixes (Overleaf draft)
 
 Record of the edits made to the Overleaf report: 2026-11-19 (sections A
-and B) and 2026-11-22 (section C). After section C the report compiles with
+and B), 2026-11-22 (section C) and up to 2026-12-02 (section D). After section C the report compiles with
 no errors, undefined references or overfull boxes (only underfull lines in
-the bibliography). Each citation fix was checked against the primary
+the bibliography); after section D it compiles with no errors or warnings. Each citation fix was checked against the primary
 source (PDF text, the IEEE Xplore abstract, or Crossref metadata).
 
 ## A. Citation fixes (applied 2026-11-19)
@@ -100,4 +100,76 @@ proposal doc.
   Crossref (DOIs, volumes, pages, author initials) or the arXiv listings in
   `research_notes/`; Holm 1979 has no DOI and is cited as in
   `docs/setup.md`.
+
+## D. End-to-end student, review and citations (recorded 2026-12-02)
+
+By then the group had cut the bibliography to 11 entries. The spatial
+(heatmap) student's text was kept; the end-to-end work was added beside it.
+Numbers come from `docs/depth_students.md` and `docs/e2e_student_design.md`
+section 7i. After these edits the report is 7 pages.
+
+**End-to-end student added:**
+- Preamble: `pgfplots` (compat 1.17).
+- Abstract (two sentences), a fourth contribution, an intro sentence, a
+  Related Work sentence citing Levine et al. 2016 (JMLR 17(39):1–40,
+  checked on the JMLR page), and a clause in the methods overview.
+- New subsection "End-to-End Depth Student" (`sec:e2e`): architecture,
+  training, the second teacher, and the cumulative ablation (a)–(g); Fig.
+  `fig:arch` (TikZ) contrasts the two students.
+- "Second evaluation" paragraph in the experimental setup: the six methods,
+  once each, on 400 fresh nominal evaluation scenarios (seeds 2000–2399),
+  with pre-specified McNemar tests and Holm's correction across five.
+- Figure `fig:e2e`: (a) the ablation chain's success with Wilson
+  intervals; (b) success against labelled steps (sample efficiency).
+- Results paragraphs (the two students tie at 70.5% vs. 70.8%; the spatial
+  softmax matters most; the heatmap student needs about 1.8× less labelled
+  data), a Discussion paragraph and a Limitations sentence.
+
+**Review fixes (setup a reader needs),** each checked against
+`docs/setup.md`:
+1. Target orientation spelled out: palm normals antiparallel, fingers
+   opposite.
+2. The partner's path continues 3–10 cm past the meeting point and then
+   stops (setup.md 1a).
+3. The learned policies' arm-state inputs listed; none describes the
+   partner.
+4. Evaluation scenarios: the second evaluation uses a fresh block.
+5. The heatmap student's loss now includes its heatmap and finger-sign
+   terms.
+6. The rotation error is defined (one rotation, covering palm tilt and
+   finger direction).
+7. Fig. 2 caption: the servo beside the teacher is in the third row.
+
+**Related Work fixes,** checked in the full texts:
+- Christen et al. 2023 were described as "distilled from privileged
+  experts". They train by reinforcement learning, guided first by a motion
+  planner using ground-truth states and then by their own frozen pretrained
+  policy (Sec. 4.4). Now said so.
+- Dropped the contrast that our partner, "instead", does not adapt to our
+  arm. HandoverSim replays recorded DexYCB human motions, which do not
+  adapt either. It is replaced by a contrast the sources support: Kim et
+  al. track the object with motion capture (OptiTrack, setup.md), our arm
+  only through unsegmented head-camera depth.
+- "The student is never asked to imitate information it could not have
+  seen" contradicted the Method section (the teacher sees without noise or
+  occlusion). Now: never asked to react to motion after its newest frame.
+- Checked and unchanged: Kim et al. (three-step decomposition, per-cycle
+  update, catch success as the headline), Fitter & Kuchenbecker, Learning
+  by Cheating (on-policy, DAgger-like supervision, Sec. 1–2), Agarwal et
+  al. (RL on scandots, then DAgger to depth, Sec. 2.2), Chaumette &
+  Hutchinson, Flash & Hogan, Fischler & Bolles, Drake.
+
+**Bibliography:**
+- Christen et al.: pages 9654–9664 added (Crossref).
+- Seven references added where the report first defines each method:
+  - RealSense D400 Series Datasheet, Doc. 337029-017, rev. 023, Mar. 2026
+    (title page; the edition setup.md uses);
+  - Wu & He, Group normalization, ECCV 2018, pp. 3–19 (Crossref);
+  - Elfwing, Uchibe & Doya, SiLU, Neural Networks 107:3–11, 2018 (Crossref);
+  - Wilson 1927 and McNemar 1947 (Crossref);
+  - Efron & Tibshirani 1993 (OpenAlex; the DOI record is the 1994 reprint,
+    so no DOI);
+  - Holm 1979, vol. 6, pp. 65–70 (OpenAlex; no DOI, issue not confirmed, so
+    omitted).
+- The 18 entries are reordered by first citation, as IEEE style requires.
 
