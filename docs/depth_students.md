@@ -209,15 +209,41 @@ With all seven changes the network has 346k parameters.
 | Teacher | published teacher (94.0% on val 1000–1399) | ours (93.5% on the same seeds; tied) |
 | On-policy rounds of its own | 1 | 15 |
 | Labelled steps collected | about 143k over five corpora (118,878 in the final fit) | about 480k (at most 150k kept) |
+| Distinct labelled steps in the final fit | 118,878 | 123,975–125,959 (runs 1–3) |
+| Gradient steps, all fits up to the released checkpoint (**E**) | 25,426 | 32,810–37,075 (runs 1–3) |
+| Samples seen (epochs × dataset size) | 4.07M | 8.39–9.48M (runs 1–3) |
 | Candidates compared at selection | 5 checkpoints, on 64 + 64 seeds | 16 rounds per run, on 100 seeds |
 | Selection seeds (validation) | 300–363, then 400–463 | 0–99 |
 | Evaluations before this one | one (1000–1171) | none |
 
 What this means for the comparison:
-- **Compute favours the end-to-end students.** They saw about 3.4 times
-  as many labelled steps and 15 on-policy rounds against one. A tie on
-  success is therefore not evidence that the end-to-end approach is more
-  data-efficient.
+- **Compute favours the end-to-end students.** Their final training sets
+  are about the same size, but the end-to-end students collected about
+  3–3.4 times as many labelled steps over 13–15 on-policy rounds, against
+  one. They also took about 1.3–1.5 times as many gradient steps, which
+  with their larger batches (256 against 160) is about 2.1–2.3 times as
+  many samples seen. A tie on success is therefore not evidence that the
+  end-to-end approach is more data-efficient.
+
+**How the compute rows were counted.** Every fit that leads to the
+released checkpoint is counted, with ceil(n / batch) gradient steps per
+epoch.
+- **Published student:** its `spatial` fit, from scratch (26 epochs on
+  101,520 steps, batch 160, 16,510 gradient steps). Then `spatial2`
+  (12 epochs on 118,878 steps, 8,916 gradient steps). Source:
+  `docs/perception_results/training/student/fits.json.gz`.
+- **End-to-end runs:** every round up to the selected one. Round 0 has
+  20 epochs and later rounds 5, at batch 256, on each round's dataset
+  size. Source: each run's `rounds.jsonl`.
+- **Not counted:**
+  - teacher training, for both methods;
+  - the published pipeline's discarded fits of its other architecture
+    (`pose`, `warm`, `finalwarm`, `round1`, `round2`);
+  - the work in the earlier students whose visits make up its datasets 3
+    and 4. The released model never trained on dataset 4 (23,747 steps).
+- **Collected steps for the end-to-end runs** are approximate: about 30k
+  in round 0 plus 30k per round, about 420k up to `dagger_c1`'s round 13
+  and 480k up to round 15.
 - **Selection.** Picking the best of 16 rounds on 100 seeds flatters the
   e2e runs' scores on seeds 0–99. It does not affect seeds 100–299 or
   2000–2399, which no choice looked at.
