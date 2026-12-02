@@ -35,6 +35,13 @@ confirmed on 400–463, and evaluated once on evaluation seeds 1000–1171. No
 number here is comparable to those evaluation results, and this student
 has not been run on evaluation seeds.
 
+**Update (2026-12-01).** With the user's go-ahead, five end-to-end
+configurations and the published student were each evaluated once, on
+fresh evaluation seeds 2000–2399. The plan was written down beforehand,
+and every method ran on the same frozen scenarios (section 7i). A summary
+of both methods, the ablation chain and every table, with the same
+statistics for all six, is in `docs/depth_students.md`.
+
 ## 0. What the design has to respect
 
 - **The student sees only `pixels`:** `proprio` (31) and `depth` (3, 120,

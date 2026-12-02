@@ -3,7 +3,8 @@
 with Wilson 95% intervals, mean loss with a bootstrap interval, and the
 median rotation error at contact; then the five pre-specified paired
 comparisons (exact McNemar on success, paired bootstrap on loss), each
-family Holm-corrected across the five.
+family Holm-corrected across the five; then, as an exploratory table, the
+same tests for every pair of methods, Holm-corrected across all 15.
 
     python scripts/compare_final_e2e.py val      # validation seeds 100-299 (the checks)
     python scripts/compare_final_e2e.py eval     # evaluation seeds 2000-2399
@@ -80,11 +81,21 @@ def main():
         print(f"| {name} | " + " | ".join(cells) + f" | {m:.2f} [{lo:.2f}, {hi:.2f}] | "
               f"{np.median(rot):.1f}° |" + (f" ({len(err)} other outcomes)" if err else ""))
     print("\nPaired (first minus second; Holm across the five, per family):\n")
-    res = []
-    for a, b in COMPARISONS:
-        sa = [data[a][s]["success"] for s in seeds]
-        sb = [data[b][s]["success"] for s in seeds]
-        res.append((a, b, mcnemar_exact(sa, sb), paired_bootstrap(loss[a], loss[b])))
+    res = [_paired(data, seeds, loss, a, b) for a, b in COMPARISONS]
+    _paired_table(res)
+    print("\nExploratory, not pre-specified: every pair (Holm across all of them, per family):\n")
+    names = list(METHODS)
+    _paired_table([_paired(data, seeds, loss, a, b)
+                   for i, a in enumerate(names) for b in names[i + 1:]])
+
+
+def _paired(data, seeds, loss, a, b):
+    sa = [data[a][s]["success"] for s in seeds]
+    sb = [data[b][s]["success"] for s in seeds]
+    return a, b, mcnemar_exact(sa, sb), paired_bootstrap(loss[a], loss[b])
+
+
+def _paired_table(res):
     p_succ = holm([m["p"] for *_, m, _ in res])
     p_loss = holm([pb["p_boot"] for *_, pb in res])
     print("| Comparison | Only first / only second | Success diff | McNemar p | Holm p "
