@@ -20,6 +20,15 @@ the arms swing through a single dap. Its kinematic replay is in
 `docs/hand_dap.md` for the motion reference and geometric contact checks.
 The paired learning-study results refer to the original rigid-hand model.
 
+There are two depth students. The published spatial student
+(`dap/student.py`, `models/policies/student.pt`) estimates the partner's
+palm pose from depth, and a frozen teacher actor turns that estimate into an
+action. The end-to-end student (`dap/e2e_student.py`) maps depth straight
+to joint velocities and is trained by DAgger. `docs/depth_students.md`
+documents both, the end-to-end ablation chain, and their paired comparison
+on evaluation seeds 2000–2399. Evaluation seeds 1000–1171 and 2000–2399
+are spent, so any new evaluation needs a fresh block.
+
 You are an expert researcher and roboticist. Work like one: question
 assumptions, check claims against code, papers and datasheets rather than
 memory, and say plainly what is verified and what is not.

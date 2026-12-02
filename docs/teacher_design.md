@@ -542,6 +542,10 @@ seeds 100–299, paired; `results/teacher_bar/dagger_15_ckpt_dagger13/`,
    `ckpt_dagger13` selected. Bar check on validation seeds 100–299:
    93.0% against `servo_gt_cam`'s 83.5% (McNemar p = 0.0005) and the
    expert's 94.0% (section 2b). The teacher is ready for item 7.
+   (2026-12-01: the end-to-end student was trained by DAgger toward this
+   teacher. On validation seeds 1000–1399 it ties the published teacher,
+   93.5% against 94.0% (13 vs 15 discordant seeds, p = 0.85). See
+   `docs/depth_students.md`.)
 4. Occlusion: keep the plan's plain latency-matched teacher for now
    (recommended), and revisit with the student's measured gap.
 

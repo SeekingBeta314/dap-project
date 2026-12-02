@@ -1,5 +1,10 @@
 # Brief for the Phase 2 agent
 
+> **Status (2026-12-01):** historical. Phase 2 is complete. For the results
+> see `docs/perception_results/README.md` (the perception study) and
+> `docs/depth_students.md` (both depth students and their final
+> comparison).
+
 You are picking up Phase 2 of an MIT 6.4210 (Robotic Manipulation) project in
 `/Users/wenfe1/Programs/dap-project` (GitHub: SeekingBeta314/dap-project,
 branch `main`). `AGENTS.md` is loaded automatically: follow it. This brief

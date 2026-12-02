@@ -832,6 +832,14 @@ streams, and each used for one thing:
   sizes are chosen in advance (sample sizes below).
 - **Paired across methods.** Every method in one comparison runs on the same
   evaluation seeds, whatever its type (planner, baseline, policy).
+- **Evaluation seeds used so far** (added 2026-12-01):
+  - 1000–1171: the perception study, on both presets
+    (`docs/perception_protocol.md`).
+  - 2000–2399: the final comparison of five end-to-end students and the
+    published student, nominal preset (`docs/depth_students.md`).
+
+  Both blocks are spent. The next evaluation should start at 2400 or
+  above, after checking `results/` and the docs for earlier use.
 
 **Analysis** (`scripts/analyze.py`):
 - **Success rates** with 95% Wilson score intervals (Wilson 1927;

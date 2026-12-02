@@ -6,7 +6,7 @@ Two KUKA iiwa arms meet palm to palm in Drake. The partner reaches along a rando
 
 ## Depth perception experiment
 
-The learned student and the classical tracking controller each drive their own arm on 172 matched nominal reaches and 172 wider reaches. The student receives three depth frames and its own arm state. A privileged teacher provides pose and action supervision during training. The classical controller uses the known static arm layout to mask the scene and locate the partner's shoulder, fits the palm plane in depth, and uses a differential inverse-kinematics servo. The student receives no layout variable.
+The learned student (the published spatial student, `dap/student.py`) and the classical tracking controller each drive their own arm on 172 matched nominal reaches and 172 wider reaches. The student receives three depth frames and its own arm state. A privileged teacher provides pose and action supervision during training. The classical controller uses the known static arm layout to mask the scene and locate the partner's shoulder, fits the palm plane in depth, and uses a differential inverse-kinematics servo. The student receives no layout variable.
 
 The student made **114/172 aligned first contacts** on nominal reaches, compared with **21/172** for the classical tracker. On wider reaches the counts were **93/172** and **17/172**. Both paired comparisons gave Holm-adjusted *p* < 0.001. Precise timing remained difficult. Only 22 nominal and 15 wide student trials aligned within 100 ms of the intended meeting.
 
@@ -18,6 +18,7 @@ A second depth student maps the same three depth frames and arm state straight t
 
 - **Spatial-softmax keypoints are what make the end-to-end student work.** It reaches about 70–73% success with them and 28–33% without them (183 seeds won against 5 lost, Holm-adjusted *p* < 0.001).
 - **The best end-to-end students and the published student tie on success.** The combined run reached 70.5% and the published student 70.8%, with 42 seeds won against 43 lost.
+- **The published student is more sample-efficient per labelled step.** At the same amount of labelled data as it trained on, the end-to-end students reach 32.5–45.5% against its 67% on validation seeds 100–299. They draw level at about 1.8 times that data, or at the same number of gradient steps.
 - **The published student, on fresh seeds:** this was its second evaluation, with the model unchanged. It scored 70.8% here, against 66.3% on seeds 1000–1171.
 
 [Both methods, the ablations and every table](docs/depth_students.md) · [Design record and pre-specified plan](docs/e2e_student_design.md)
@@ -56,7 +57,7 @@ The earlier depth-to-joint-goal experiment compared a learned policy with a pose
 | `scripts/check_teacher.py` | The teacher's bar check: a checkpoint, `servo_gt_cam` and the servo expert on validation seeds 100–299 (`teacher_bar`), analysed by `analyze.py` | done |
 | `dap/e2e_student.py` | End-to-end depth student: a frame-stack CNN on `pixels` (or the same encoder with a GRU, and an optional auxiliary pose loss), trained by DAgger toward our teacher (`results/teacher/dagger_15/ckpt_dagger13`, not `models/policies/teacher`) with a capped aggregated dataset (frames stored once, float16) and random shifts; a loader for scoring | done; best so far 33/100 on validation seeds 0–99, pose loss round 15; no better than the plain stack on average (docs/e2e_student_design.md 5b–5d). Later: spatial-softmax keypoints and the published student's input and layers, 70.5% on evaluation seeds 2000–2399 (docs/depth_students.md) |
 | `scripts/train_e2e_student.py` | Train the end-to-end student (round 0 teacher-driven, then student-driven rounds); every round checkpointed and scored on validation seeds | done |
-| `scripts/check_e2e_student.py` | The end-to-end student check: a checkpoint, `servo_depth`, `servo_gt_cam` and the teacher on validation seeds 100–299 (`student_check`), analysed by `analyze.py` | done; 37.0% against `servo_depth`'s 14.0% (docs/e2e_student_design.md 5e) |
+| `scripts/check_e2e_student.py` | The end-to-end student check: a checkpoint, `servo_depth`, `servo_gt_cam` and the teacher on validation seeds 100–299 (`student_check`), analysed by `analyze.py` | done; 37.0% against `servo_depth`'s 14.0% (docs/e2e_student_design.md 5e). The checks of the final configurations are in docs/depth_students.md 7a |
 | `scripts/final_eval_e2e.py` | The final comparison on evaluation seeds 2000–2399: each method once on the same frozen scenarios; refuses an existing output folder | done (docs/depth_students.md 7b) |
 | `scripts/compare_final_e2e.py` | Tables for the final comparison: Wilson rates, loss, rotation error, the five pre-specified paired tests and the exploratory all-pairs table, Holm-corrected | done |
 | `scripts/compare_students.py` | Both students, both teachers and the camera baselines, paired, on validation seeds 1000–1399 (a check) | done |
@@ -86,6 +87,8 @@ partner), `+x` points toward the fingers.
 ## Setup
 
 Clone the study branch with Git so the experiment runner can record the commit used for each run.
+
+`main` contains that branch plus the end-to-end student and the final comparison (`docs/depth_students.md`). Clone `main` instead to reproduce those.
 
 ```bash
 git clone --branch finish/dap-study https://github.com/SeekingBeta314/dap-project.git
