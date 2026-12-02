@@ -1,9 +1,9 @@
 # Report fixes (Overleaf draft)
 
 Record of the edits made to the Overleaf report: 2026-11-19 (sections A
-and B), 2026-11-22 (section C) and up to 2026-12-02 (section D). After section C the report compiles with
+and B), 2026-11-22 (section C) and up to 2026-12-02 (sections D and E). After section C the report compiles with
 no errors, undefined references or overfull boxes (only underfull lines in
-the bibliography); after section D it compiles with no errors or warnings. Each citation fix was checked against the primary
+the bibliography); after sections D and E it compiles with no errors or warnings. Each citation fix was checked against the primary
 source (PDF text, the IEEE Xplore abstract, or Crossref metadata).
 
 ## A. Citation fixes (applied 2026-11-19)
@@ -172,4 +172,48 @@ section 7i. After these edits the report is 7 pages.
   - Holm 1979, vol. 6, pp. 65–70 (OpenAlex; no DOI, issue not confirmed, so
     omitted).
 - The 18 entries are reordered by first citation, as IEEE style requires.
+
+## E. Figure and table check (2026-12-02)
+
+Every figure and table was checked against the repository records; the
+report is still 7 pages.
+
+**Data checked:**
+- Fig. 1: held-out nominal seed 1009, where the student touches at 5.1°
+  (`docs/perception_results/nominal/trials.jsonl.gz`). "0.45 s before
+  contact" is not checked: the script that made `task.pdf` is not in the
+  repository.
+- Fig. 4: the bars match `docs/perception_results/outcomes.csv`.
+- Fig. 5: the points and intervals match `by_speed.csv`.
+- Fig. 6: (a) matches `scripts/compare_final_e2e.py eval`; (b) matches
+  `scripts/compare_final_e2e.py budget` and `val`.
+- Tables I and II match `paired.csv` and `rates.csv`.
+- Figs. 2 and 3 agree with the Method section.
+
+**Caption fixes:**
+- Fig. 3 implied that only the end-to-end student is trained toward the
+  teacher's actions. The heatmap student's main loss term is the same
+  action match through the frozen policy. Now: both are trained toward the
+  teacher's actions, and the heatmap student is also supervised on the palm.
+- Fig. 4 said "a timeout of at most 5 cm is a near miss" without saying
+  what is measured. Now: timeouts are split by how close the palms came
+  during the trial (`min_palm_dist`, `scripts/analyze_perception.py`), and
+  no trial ended in a controller error (the `crash` column is 0).
+
+**Placement, following the IEEE template in the project**
+(`conference_101719.pdf`, "Figures and Tables"):
+- "Figure captions should be below the figures; table heads should appear
+  above the tables." The table captions were briefly moved below the tables
+  on request, then restored above them; net, no change.
+- "Insert figures and tables after they are cited in the text." Fig. 6's
+  source moved below the paragraph that first cites it. It still prints at
+  the top of page 7.
+- "Fig." is used throughout, as the template asks.
+
+**Not changed:** the template asks for 8-point figure labels. Fig. 5's
+labels print at about 4–5 pt and Fig. 4's at about 6–7 pt (matplotlib
+figures 8.9 and 10.1 in wide, scaled to the column and to 0.85 of the text
+width). Their labels also differ from the text's method names (e.g.
+"Classical depth" for servo-depth). The team decided to keep both figures
+as they are.
 
