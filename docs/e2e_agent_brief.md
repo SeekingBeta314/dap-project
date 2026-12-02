@@ -1,5 +1,11 @@
 # Brief: continuing the end-to-end depth student
 
+> **Status (2026-12-01):** historical. The user chose a combined run
+> (`dagger_c1`) instead of the E1–E4 sequence below. That run, the
+> ablation chain and the one-look evaluation on seeds 2000–2399 are
+> complete. See `docs/depth_students.md`, and section 7i of
+> `docs/e2e_student_design.md`.
+
 You are picking up the end-to-end (e2e) depth student in
 `/Users/wenfe1/Programs/dap-project` (branch `e2e-next-steps`, which
 includes the faster pipeline from branch `speedup`). `AGENTS.md` loads

@@ -8,7 +8,10 @@ next runs (2026-11-30). The user chose one combined run instead
 (2026-12-01, sections 7e–7g); its selected round scored 72% on seeds
 100–299 against 37% for `dagger_a1` and 67% for the published student on
 the same seeds (section 7h). First probes of which changes mattered are in
-section 7i. Labels as in `docs/setup.md`:
+section 7i. Section 7i also holds the final comparison: five end-to-end
+configurations and the published student, each evaluated once on fresh
+evaluation seeds 2000–2399 (2026-12-01). The summary for both students is
+`docs/depth_students.md`. Labels as in `docs/setup.md`:
 - **V:** verified in the paper or code.
 - **E:** measured here.
 - **Ours:** our choice.
@@ -1400,7 +1403,27 @@ The table uses the same columns as the 100–299 table.
   second of Oliver's student.
 - Oliver's student has its own teacher and training data, so 1 vs 6
   compares whole methods.
- others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
+
+#### After the evaluation: sample efficiency (2026-12-01, validation seeds only)
+
+The user asked for sample efficiency to be compared. For runs 1–3, the
+rounds that first reach the published student's training budgets were
+fixed from `rounds.jsonl` before anything was run:
+- round 3 for its 118,878 labelled steps;
+- round 6 for its 4.07M samples seen;
+- round 10 for its 25,426 gradient steps.
+
+Those nine checkpoints were checked on validation seeds 100–299 and
+paired with its check rows there. No evaluation seed was touched, and no
+method was changed.
+- **At its data budget** every run is far behind: 32.5–45.5% against
+  67%, all resolved after Holm across the nine.
+- **At its samples seen** runs 1 and 2 are level with it.
+- **At its gradient steps** all three runs are level with it.
+
+Tables and caveats are in `docs/depth_students.md` section 6a.
+
+## References (new here; others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
 
 - Chen, Zhou, Koltun, Krähenbühl. Learning by cheating. CoRL 2019, arXiv:1912.12294; code dotchen/LearningByCheating, release-0.9.6.
 - Agarwal, Kumar, Malik, Pathak. Legged locomotion in challenging terrains using egocentric vision. CoRL 2022, arXiv:2211.07638.

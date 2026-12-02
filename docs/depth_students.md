@@ -13,7 +13,8 @@ Section 7i of `docs/e2e_student_design.md` is the day-by-day record. The
 published student's own record is
 `docs/perception_results/training/student/README.md`. This document
 collects both and adds nothing that is not in those records or in the
-trial files named here.
+trial files named here. That includes the matched-budget checks of
+section 6a, which were run after the evaluation, on validation seeds.
 
 Labels, as in `docs/setup.md`:
 - **E:** measured here.
@@ -40,9 +41,17 @@ down before the run (section 7 below).
   lower). This is not resolved in the pre-specified comparison
   (`dagger_c1`, Holm p = 0.16). It is resolved for one run
   (`dagger_c1_noE4_noE3`) in the exploratory all-pairs table.
+- **The published student is more sample-efficient per labelled step**
+  (section 6a, validation seeds). At its data budget the end-to-end
+  students reach 32.5–45.5% against its 67%. They need about 1.8 times the
+  labelled data to draw level. At its number of samples seen or gradient
+  steps they are comparable.
 - **The two methods fail differently.** The end-to-end students time out
   more. The published student collides more, and its median rotation
   error at contact is larger.
+- **Contact quality (exploratory, section 7d).** When both touch, the
+  end-to-end students place the palm 1.3–2.4° and 3–4 mm more accurately,
+  but 33–50 ms further from the intended meeting time.
 
 ## 2. What both students share
 
@@ -153,7 +162,8 @@ This summarizes `docs/e2e_student_design.md` sections 0–3, 5d and 7e–7g.
   lr 3e-4, a fresh optimizer each round, on MPS.
 - **Cap:** the dataset holds at most 150k steps. Past the cap, the
   oldest student round is dropped and round 0 is kept.
-- **Total:** about 480k steps collected over the run.
+- **Total:** about 31k steps collected per round, about 500k over 15
+  rounds (section 5).
 
 **Loss:**
 - an action term: MSE to the teacher's clipped action;
@@ -207,8 +217,8 @@ With all seven changes the network has 346k parameters.
 |---|---|---|
 | What the network outputs | partner pose; a frozen actor gives the action | the action itself |
 | Teacher | published teacher (94.0% on val 1000–1399) | ours (93.5% on the same seeds; tied) |
-| On-policy rounds of its own | 1 | 15 |
-| Labelled steps collected | about 143k over five corpora (118,878 in the final fit) | about 480k (at most 150k kept) |
+| On-policy rounds of its own, up to the released checkpoint | 1 | 13 (run 1) or 15 (runs 2 and 3) |
+| Labelled steps collected (**E**) | 142,625 over five corpora; the released model trained on 118,878 of them | 437,800 (run 1, to round 13); 496,209 and 497,998 (runs 2 and 3, to round 15); at most 150k kept at once |
 | Distinct labelled steps in the final fit | 118,878 | 123,975–125,959 (runs 1–3) |
 | Gradient steps, all fits up to the released checkpoint (**E**) | 25,426 | 32,810–37,075 (runs 1–3) |
 | Samples seen (epochs × dataset size) | 4.07M | 8.39–9.48M (runs 1–3) |
@@ -218,12 +228,21 @@ With all seven changes the network has 346k parameters.
 
 What this means for the comparison:
 - **Compute favours the end-to-end students.** Their final training sets
-  are about the same size, but the end-to-end students collected about
-  3–3.4 times as many labelled steps over 13–15 on-policy rounds, against
-  one. They also took about 1.3–1.5 times as many gradient steps, which
-  with their larger batches (256 against 160) is about 2.1–2.3 times as
-  many samples seen. A tie on success is therefore not evidence that the
-  end-to-end approach is more data-efficient.
+  are about the same size. But the end-to-end students collected 3.7–4.2
+  times as many labelled steps as the released model trained on (3.1–3.5
+  times the published pipeline's whole collection), over 13–15 on-policy
+  rounds against one. They also took about 1.3–1.5 times as many gradient
+  steps, which with their larger batches (256 against 160) is about
+  2.1–2.3 times as many samples seen. A tie on success is therefore not
+  evidence that the end-to-end approach is more data-efficient. Section 6a
+  measures the end-to-end students at the published student's budgets.
+- **Selection.** Picking the best of 16 rounds on 100 seeds flatters the
+  e2e runs' scores on seeds 0–99. It does not affect seeds 100–299 or
+  2000–2399, which no choice looked at.
+- **Teachers** are tied within noise on paired validation seeds, so they
+  are an unlikely explanation for any gap.
+- **The comparison is between whole methods.** It shows which pipeline
+  does better as built, not which single design choice is responsible.
 
 **How the compute rows were counted.** Every fit that leads to the
 released checkpoint is counted, with ceil(n / batch) gradient steps per
@@ -235,6 +254,10 @@ epoch.
 - **End-to-end runs:** every round up to the selected one. Round 0 has
   20 epochs and later rounds 5, at batch 256, on each round's dataset
   size. Source: each run's `rounds.jsonl`.
+- **Collected steps per end-to-end round:** recovered from `rounds.jsonl`
+  as the growth of the dataset plus the size of any round dropped by the
+  cap. Each round adds about 31k steps, because collection finishes the
+  episode that crosses 30k.
 - **Not counted:**
   - teacher training, for both methods;
   - the published pipeline's fits of its other ("global") architecture,
@@ -242,17 +265,9 @@ epoch.
     `round2`). None of their weights are in the released model. The
     runner-up is archived as `runner_up.pt`;
   - the work in the earlier students whose visits make up its datasets 3
-    and 4. The released model never trained on dataset 4 (23,747 steps).
-- **Collected steps for the end-to-end runs** are approximate: about 30k
-  in round 0 plus 30k per round, about 420k up to `dagger_c1`'s round 13
-  and 480k up to round 15.
-- **Selection.** Picking the best of 16 rounds on 100 seeds flatters the
-  e2e runs' scores on seeds 0–99. It does not affect seeds 100–299 or
-  2000–2399, which no choice looked at.
-- **Teachers** are tied within noise on paired validation seeds, so they
-  are an unlikely explanation for any gap.
-- **The comparison is between whole methods.** It shows which pipeline
-  does better as built, not which single design choice is responsible.
+    and 4. The released model never trained on dataset 4 (23,747 steps);
+  - for run 1 only, the training of `dagger_a1` rounds 1 and 3, which
+    drove 10k of its round-0 steps (change (g)).
 
 ## 6. The ablation chain
 
@@ -293,6 +308,93 @@ tests of runs 1 vs 2, 2 vs 3 and 3 vs 4.
   and E3 in rounds 1, 5 and 6.
 - **Neither changes the final level.** Both differences at the final
   round are small and unresolved (section 7).
+
+### 6a. Sample efficiency: the end-to-end students at the published student's budgets
+
+Section 5's totals compare finished students. This section asks how good
+an end-to-end student is once it has used the same budget as Oliver's
+released model.
+
+**Budgets.** The published student trained on:
+- 118,878 labelled steps;
+- 4.07M samples seen;
+- 25,426 gradient steps.
+
+For each spatial end-to-end run (1–3), the round that first reaches each
+budget was fixed from `rounds.jsonl` before any of these checks ran. No
+result chose it:
+- round 3 for labelled steps (124–127k collected);
+- round 6 for samples seen (3.9–4.0M);
+- round 10 for gradient steps (24.9–25.4k).
+
+**The check.** Each of those nine checkpoints was checked on validation
+seeds 100–299 (`check_e2e_student.py`, 2026-12-01, after the
+evaluation). They were then paired with the published student's check
+rows on the same seeds and frozen scenarios.
+- These are checks, not evaluations.
+- The selected checkpoints of section 7a are the same runs at later
+  rounds.
+- Holm correction is across the nine comparisons.
+- `compare_final_e2e.py budget` prints both tables.
+
+| Checkpoint | Budget matched | Collected | Gradient steps | Samples seen | Success | Timeout | Loss | Rot err |
+|---|---|---|---|---|---|---|---|---|
+| 1 `dagger_c1` round 3 | labelled steps | 126,790 | 8,165 | 2.09M | 45.5 [38.7, 52.4] | 29.5 | 8.16 [7.22, 9.11] | 6.9° |
+| 1 `dagger_c1` round 6 | samples seen | 220,201 | 15,565 | 3.98M | 62.5 [55.6, 68.9] | 15.0 | 6.10 [5.20, 7.04] | 5.5° |
+| 1 `dagger_c1` round 10 | gradient steps | 344,554 | 25,420 | 6.50M | 70.0 [63.3, 75.9] | 8.5 | 5.60 [4.67, 6.58] | 4.9° |
+| 2 `dagger_c1_noE4` round 3 | labelled steps | 123,988 | 7,875 | 2.01M | 33.5 [27.3, 40.3] | 39.5 | 8.86 [8.05, 9.69] | 9.2° |
+| 2 `dagger_c1_noE4` round 6 | samples seen | 217,445 | 15,170 | 3.88M | 63.5 [56.6, 69.9] | 10.5 | 6.00 [5.10, 6.94] | 5.7° |
+| 2 `dagger_c1_noE4` round 10 | gradient steps | 341,231 | 24,860 | 6.36M | 72.0 [65.4, 77.8] | 6.0 | 5.44 [4.55, 6.37] | 5.0° |
+| 3 `dagger_c1_noE4_noE3` round 3 | labelled steps | 124,877 | 7,915 | 2.02M | 32.5 [26.4, 39.3] | 26.5 | 10.09 [9.18, 10.99] | 11.6° |
+| 3 `dagger_c1_noE4_noE3` round 6 | samples seen | 218,471 | 15,215 | 3.89M | 36.0 [29.7, 42.9] | 37.0 | 8.90 [8.03, 9.81] | 7.2° |
+| 3 `dagger_c1_noE4_noE3` round 10 | gradient steps | 342,916 | 24,950 | 6.38M | 70.5 [63.8, 76.4] | 5.0 | 5.89 [4.93, 6.90] | 5.1° |
+| 6 Oliver's student | (its own) | 118,878 trained on | 25,426 | 4.07M | 67.0 [60.2, 73.1] | 3.0 | 6.00 [5.14, 6.95] | 7.3° |
+
+| Against Oliver's student | Only e2e / only Oliver's | Success diff | McNemar p (Holm) | Loss diff [95%] | Bootstrap p (Holm) |
+|---|---|---|---|---|---|
+| 1, round 3 | 8 / 51 | −21.5 pts | 9.1e-09 (5.4e-08) | +2.16 [+1.32, +3.01] | 0.0002 (0.0018) |
+| 1, round 6 | 18 / 27 | −4.5 pts | 0.23 (0.93) | +0.10 [−0.74, +0.92] | 0.81 (1) |
+| 1, round 10 | 22 / 16 | +3.0 pts | 0.42 (0.97) | −0.40 [−1.19, +0.38] | 0.30 (1) |
+| 2, round 3 | 10 / 77 | −33.5 pts | 5.9e-14 (4.7e-13) | +2.86 [+1.91, +3.79] | 0.0002 (0.0018) |
+| 2, round 6 | 17 / 24 | −3.5 pts | 0.35 (0.97) | −0.00 [−0.80, +0.79] | 0.99 (1) |
+| 2, round 10 | 24 / 14 | +5.0 pts | 0.14 (0.72) | −0.56 [−1.41, +0.30] | 0.20 (1) |
+| 3, round 3 | 9 / 78 | −34.5 pts | 7.5e-15 (6.7e-14) | +4.09 [+3.05, +5.11] | 0.0002 (0.0018) |
+| 3, round 6 | 8 / 70 | −31.0 pts | 1.7e-13 (1.2e-12) | +2.90 [+2.07, +3.74] | 0.0002 (0.0018) |
+| 3, round 10 | 22 / 15 | +3.5 pts | 0.32 (0.97) | −0.11 [−1.00, +0.79] | 0.80 (1) |
+
+**What this shows.**
+- **Per labelled step, the published student is more sample-efficient.**
+  With as much labelled data as Oliver's model trained on, every
+  end-to-end run is far behind. Success is 32.5–45.5% against 67%, and
+  all three gaps are resolved after Holm.
+- **The end-to-end students need about 1.8 times the labelled data to
+  catch up.** By round 6 (about 218–220k steps collected) runs 1 and 2
+  are level with Oliver's student. That is 1.8 times the 118,878 steps it
+  trained on, and 1.5 times its pipeline's whole collection of 142,625.
+- **Run 3 (without E3) is still far behind at round 6.** This matches
+  E3's speed-up in section 6.
+- **Per sample seen or per gradient step, the methods are comparable.**
+  At Oliver's number of samples seen (round 6), runs 1 and 2 are not
+  distinguishable from his student. At his number of gradient steps
+  (round 10), all three are level or slightly ahead (+3 to +5 points,
+  unresolved).
+- **The end-to-end students keep improving after these budgets.** Their
+  selected rounds (13 and 15) reach the 72–74% of section 7a.
+
+**Caveats.**
+- **Round granularity.** Rounds come in steps of about 31k collected
+  steps, so a budget is matched only to within a round. Round 3 slightly
+  exceeds Oliver's data budget, and round 6 slightly undershoots his
+  samples seen.
+- **Hidden data in run 1.** Run 1's round 0 includes 10k steps driven by
+  `dagger_a1` checkpoints, whose training is not counted. Run 2 has no
+  such data, and its curve is the cleanest.
+- **Hidden data on Oliver's side.** His labelled steps include data
+  collected by earlier students and an IK-goal policy (section 3). Their
+  training is not counted either.
+- **Validation seeds, not evaluation seeds.** These are checks on
+  validation seeds 100–299, with one run per configuration. They say
+  nothing about the evaluation seeds.
 
 ## 7. Results: the same statistics for every method
 
@@ -431,6 +533,51 @@ The same table on validation seeds 100–299 is printed by
 - **The 4 vs 5 step:** its success difference is resolved there (Holm
   p = 0.013), unlike on the evaluation seeds.
 
+### 7d. Exploratory: success by partner speed, and contact quality (evaluation seeds)
+
+Not pre-specified. Both tables come from `scripts/analyze.py`'s output
+for the evaluation run (`by_speed.csv`, `paired.csv`). It applies the
+same code to every method.
+
+**Success by the partner's realized peak speed.** Each cell is the
+percentage with a Wilson 95% interval. The bins are `analyze.py`'s
+defaults.
+
+| Method | 0.15–0.30 m/s (n = 62) | 0.30–0.45 m/s (n = 82) | 0.45–0.60 m/s (n = 85) | 0.60–0.75 m/s (n = 83) | 0.75–0.91 m/s (n = 88) |
+|---|---|---|---|---|---|
+| 1 `dagger_c1` | 71 [59, 81] | 84 [75, 90] | 73 [63, 81] | 71 [61, 80] | 55 [44, 65] |
+| 2 `dagger_c1_noE4` | 81 [69, 89] | 83 [73, 90] | 84 [74, 90] | 69 [58, 78] | 44 [34, 55] |
+| 3 `dagger_c1_noE4_noE3` | 82 [71, 90] | 83 [73, 90] | 79 [69, 86] | 71 [61, 80] | 51 [41, 61] |
+| 4 `dagger_c1_noE4_noE3_stack` | 44 [32, 56] | 32 [23, 42] | 26 [18, 36] | 28 [19, 38] | 16 [10, 25] |
+| 5 `dagger_a1` | 39 [28, 51] | 46 [36, 57] | 29 [21, 40] | 35 [26, 46] | 18 [12, 28] |
+| 6 Oliver's student | 79 [67, 87] | 71 [60, 79] | 76 [66, 84] | 76 [66, 84] | 55 [44, 65] |
+
+- **Every method is worst against the fastest partners.**
+- **The spatial end-to-end students and Oliver's student overlap in
+  every bin.** No bin was tested separately.
+
+**Contact quality, paired.** This compares each spatial end-to-end
+student with Oliver's student, on the seeds where both made contact.
+- **Measures:** mean differences, first minus second, with a 95%
+  bootstrap interval. Timing uses |time error|.
+- **Correction:** the Holm p in brackets is `analyze.py`'s, across all 75
+  tests in its paired table (15 pairs × 5 measures).
+
+| Comparison | Both made contact | Rotation error | Position error | \|Time error\| |
+|---|---|---|---|---|
+| 1 vs 6 | 273 | −2.42° [−3.28, −1.64] (0.013) | −2.9 mm [−4.5, −1.2] (0.047) | +33 ms [+3, +63] (1) |
+| 2 vs 6 | 269 | −1.75° [−2.51, −0.95] (0.013) | −4.0 mm [−5.6, −2.4] (0.013) | +50 ms [+16, +84] (0.21) |
+| 3 vs 6 | 290 | −1.28° [−2.35, −0.13] (1) | −2.8 mm [−4.4, −1.1] (0.04) | +47 ms [+18, +76] (0.076) |
+
+- **Placement:** when both touch, the end-to-end students place the palm
+  slightly more accurately. Rotation error is 1.3–2.4° lower and position
+  error 3–4 mm lower; most of these differences are resolved after the
+  75-test correction.
+- **Timing:** they touch 33–50 ms further from the intended meeting
+  time. None of the timing differences is resolved after correction.
+- **Speed bias:** the comparison conditions on both methods making
+  contact, so it covers the reaches both could handle.
+
 ## 8. What we conclude, and what we do not
 
 **Supported by the evaluation (pre-specified, Holm-corrected).**
@@ -443,6 +590,12 @@ The same table on validation seeds 100–299 is printed by
   which is a different claim.
 - **The best end-to-end student and the published student succeed
   equally often** (70.5% against 70.8%).
+
+**Supported by the checks on validation seeds (section 6a, Holm across nine).**
+- **Per labelled step, the published student learns faster.** At its
+  data budget every end-to-end run is 21.5–34.5 points behind it.
+- **The end-to-end students draw level at about 1.8 times the labelled
+  data,** or at the same number of samples seen or gradient steps.
 
 **Not supported.**
 - **Changes (b)–(e) without spatial softmax have no resolved effect**
@@ -501,6 +654,8 @@ All commands run from the repository root with `.venv/bin/python`.
 # the tables above
 .venv/bin/python scripts/compare_final_e2e.py val
 .venv/bin/python scripts/compare_final_e2e.py eval
+# sample efficiency (section 6a): first check rounds 3, 6 and 10 of runs 1-3 as above
+.venv/bin/python scripts/compare_final_e2e.py budget
 ```
 
 The evaluation command is in `docs/e2e_student_design.md` section 7i. It
@@ -513,6 +668,7 @@ repeated by accident.
 |---|---|
 | Per-run config, rounds, validation rows, checkpoints | `results/student/<run>/` (gitignored) |
 | Checks on 100–299 | `results/student_check/<run>_ckpt_round<k>/`, `results/student_check/published_student/` |
+| Matched-budget checks (section 6a) | `results/student_check/<run>_ckpt_round{3,6,10}/` for runs 1–3 |
 | Evaluation on 2000–2399 | `results/final_eval/e2e_2000_2399/` (`config.json` with SHA-256, `trials.jsonl`) |
 | Teacher comparison on 1000–1399 | `results/student_compare/dagger_a1_ckpt_round15/` (`scripts/compare_students.py`) |
 | Published student's training and first evaluation | `docs/perception_results/` |

@@ -3,6 +3,9 @@
 For the completed study, see the [held-out results](perception_results/README.md),
 [evaluation protocol](perception_protocol.md) and [report and video assets](presentation_assets/README.md).
 The dated handoff below records the original design decisions.
+Item 7 produced two students. Both, the end-to-end ablation chain and their
+paired evaluation on fresh seeds 2000–2399 are in
+[`depth_students.md`](depth_students.md).
 
 Status: written 2026-11-22, at the end of Phase 1. This is the handoff for
 whoever picks up Phase 2. It says what Phase 1 established, what Phase 2 is
