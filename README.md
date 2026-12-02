@@ -12,6 +12,16 @@ The student made **114/172 aligned first contacts** on nominal reaches, compared
 
 [Results, uncertainty and raw trials](docs/perception_results/README.md) · [Figures and video footage](docs/presentation_assets/README.md) · [Prespecified comparisons](docs/perception_protocol.md) · [Simulation parameters](docs/setup.md)
 
+## End-to-end student and the final comparison
+
+A second depth student maps the same three depth frames and arm state straight to joint velocities. It is trained by DAgger toward a privileged teacher (`dap/e2e_student.py`). Six controllers were then evaluated once each, on 400 fresh evaluation seeds (2000–2399), with the same frozen scenarios and the same paired statistics: five end-to-end configurations forming an ablation chain, and the published student above.
+
+- **Spatial-softmax keypoints are what make the end-to-end student work.** It reaches about 70–73% success with them and 28–33% without them (183 seeds won against 5 lost, Holm-adjusted *p* < 0.001).
+- **The best end-to-end students and the published student tie on success.** The combined run reached 70.5% and the published student 70.8%, with 42 seeds won against 43 lost.
+- **The published student, on fresh seeds:** this was its second evaluation, with the model unchanged. It scored 70.8% here, against 66.3% on seeds 1000–1171.
+
+[Both methods, the ablations and every table](docs/depth_students.md) · [Design record and pre-specified plan](docs/e2e_student_design.md)
+
 ## Watch the cupped-hand dap
 
 This authored gesture illustrates the human motion that motivated the rigid-hand perception benchmark. Two KUKA iiwa arms start with their cupped right hands about 66 cm apart. The striking arm sweeps outward and up, rolls its wrist into a single palm tap, then follows a lower curve back. The receiving arm follows a shorter arc. All fingers and thumbs hold their shape. The fixed camera shows the full swing, and the profile view shows the palms at contact.
@@ -44,9 +54,12 @@ The earlier depth-to-joint-goal experiment compared a learned policy with a pose
 | `dap/student.py` | Depth-conditioned student and checkpoint loader | [Training evidence](docs/perception_results/training/student/) |
 | `scripts/train_teacher.py` | Train the teacher on the bank (`--warm-start N` to start from the expert, `--dagger-rounds R`, `--kick-coef`); checkpoints scored on validation seeds | done |
 | `scripts/check_teacher.py` | The teacher's bar check: a checkpoint, `servo_gt_cam` and the servo expert on validation seeds 100–299 (`teacher_bar`), analysed by `analyze.py` | done |
-| `dap/e2e_student.py` | End-to-end depth student: a frame-stack CNN on `pixels` (or the same encoder with a GRU, and an optional auxiliary pose loss), trained by DAgger toward our teacher (`results/teacher/dagger_15/ckpt_dagger13`, not `models/policies/teacher`) with a capped aggregated dataset (frames stored once, float16) and random shifts; a loader for scoring | done; best so far 33/100 on validation seeds 0–99, pose loss round 15; no better than the plain stack on average (docs/e2e_student_design.md 5b–5d) |
+| `dap/e2e_student.py` | End-to-end depth student: a frame-stack CNN on `pixels` (or the same encoder with a GRU, and an optional auxiliary pose loss), trained by DAgger toward our teacher (`results/teacher/dagger_15/ckpt_dagger13`, not `models/policies/teacher`) with a capped aggregated dataset (frames stored once, float16) and random shifts; a loader for scoring | done; best so far 33/100 on validation seeds 0–99, pose loss round 15; no better than the plain stack on average (docs/e2e_student_design.md 5b–5d). Later: spatial-softmax keypoints and the published student's input and layers, 70.5% on evaluation seeds 2000–2399 (docs/depth_students.md) |
 | `scripts/train_e2e_student.py` | Train the end-to-end student (round 0 teacher-driven, then student-driven rounds); every round checkpointed and scored on validation seeds | done |
 | `scripts/check_e2e_student.py` | The end-to-end student check: a checkpoint, `servo_depth`, `servo_gt_cam` and the teacher on validation seeds 100–299 (`student_check`), analysed by `analyze.py` | done; 37.0% against `servo_depth`'s 14.0% (docs/e2e_student_design.md 5e) |
+| `scripts/final_eval_e2e.py` | The final comparison on evaluation seeds 2000–2399: each method once on the same frozen scenarios; refuses an existing output folder | done (docs/depth_students.md 7b) |
+| `scripts/compare_final_e2e.py` | Tables for the final comparison: Wilson rates, loss, rotation error, the five pre-specified paired tests and the exploratory all-pairs table, Holm-corrected | done |
+| `scripts/compare_students.py` | Both students, both teachers and the camera baselines, paired, on validation seeds 1000–1399 (a check) | done |
 | `dap/bank.py` | Training scenario bank: sampled once from training seeds, rebuilt exactly in ~0.1 s | done |
 | `dap/policy_eval.py` | Scores a learned policy on experiment seeds like any trial | done |
 | `dap/estimator.py` | Constant-acceleration Kalman filter + palm-normal and finger-direction filters | done (first pass) |
@@ -63,6 +76,7 @@ The earlier depth-to-joint-goal experiment compared a learned policy with a pose
 | `scripts/analyze.py` | Paired analysis: rates with Wilson CIs, McNemar, paired bootstrap of the loss, success vs. partner speed | done |
 | `tests/` | Scene, camera, depth noise, feasibility, scenario, scoring, stats, estimator, trial harness, seed splits, baselines, perception, scenario bank, env (gymnasium `check_env`), policy scoring, analysis, and a regression lock on trial and env behavior (`tests/data/regression_golden.json`) | passing |
 | `docs/` | Setup (with sources), the perception pipeline, and a record of edits made to the report (`report_fixes.md`) | |
+| `docs/depth_students.md` | Both depth students' methods, the end-to-end ablation chain and the final paired comparison | |
 | `notebooks/` | Scratch notebooks (clear outputs before committing) | |
 | `results/` | Experiment outputs (git-ignored) | |
 

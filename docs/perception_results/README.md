@@ -80,3 +80,18 @@ done
 ```
 
 A single checkpoint for each learned method was evaluated. The uncertainty intervals describe variation over simulated scenarios. The cameras share the same calibration, timing, noise model and per-seed noise stream. Different actions can cause different occlusions after the robots begin moving. The partner follows a preprogrammed reach. The first-contact score uses geometry alone. The cupped-hand choreography and these benchmark trials serve different purposes. [Protocol](../perception_protocol.md) · [Camera agreement test](../../tests/test_perception.py) · [Motion reference and contact audit](../hand_dap.md)
+
+## A second evaluation of the released student
+
+The released student (`models/policies/student.pt`, unchanged) was
+evaluated again on the nominal preset, on fresh evaluation seeds 2000–2399
+(n = 400). It ran alongside five end-to-end students on the same frozen
+scenarios.
+
+| Evaluation | Seeds | Success |
+|---|---|---|
+| This study, nominal preset | 1000–1171 | 66.3% [58.9, 72.9] |
+| Second evaluation | 2000–2399 | 70.8% [66.1, 75.0] |
+
+The methods, the paired statistics and the caveats are in
+[`docs/depth_students.md`](../depth_students.md).
