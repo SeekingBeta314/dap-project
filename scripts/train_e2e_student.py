@@ -16,6 +16,12 @@ Round 0 can also mix in teacher-driven steps with DART noise on the executed
 actions (--warm-noise-steps; labels stay clean) and steps driven by earlier
 student checkpoints (--warm-drivers), all labelled by the teacher.
 
+A finished run continues to more rounds in its own folder with the same
+arguments, a larger --rounds and --resume-from <its last round>: the rounds
+the dataset cap kept are collected again (each must match rounds.jsonl) and
+training goes on from that round's checkpoint (resume_round<K>.json records
+the resume).
+
 Round 0 is the teacher driving (--warm-steps steps, fitted for
 --warm-epochs); each later round the student drives for --round-steps steps,
 the teacher labels them, and the student is refitted on the whole capped
@@ -132,6 +138,56 @@ def validate(out, ckpt, k, seeds, workers, teacher_rows, frozen):
     return stats
 
 
+def kept_rounds(rows, k):
+    """The rounds the dataset cap still holds after round `k`, from the
+    `dropped_rounds` recorded in rounds.jsonl `rows`."""
+    dropped = {j for r in rows[:k + 1] for j in r["dropped_rounds"]}
+    return [j for j in range(k + 1) if j not in dropped]
+
+
+def rebuild_dataset(out, k, args, collect_fn=collect, load_fn=load_student):
+    """The capped dataset as it was after round `k` of the run in `out`:
+    each round the cap kept is collected again with its own seed and driver
+    (round 0 the teacher, round j the checkpoint of round j - 1), and must
+    match the episode count and rollout success recorded for it."""
+    rows = [json.loads(line) for line in open(out / "rounds.jsonl")]
+    data = Dataset(args.cap)
+    for j in kept_rounds(rows, k):
+        net = None if j == 0 else load_fn(out / f"ckpt_round{j - 1}.pt").net
+        episodes = collect_fn(args.warm_steps if j == 0 else args.round_steps, args.bank,
+                              args.teacher, net, args.workers, seed=args.seed * 100 + j,
+                              palm_label=not args.no_palm_label)
+        got = (len(episodes), float(np.mean([e["success"] for e in episodes])))
+        want = (rows[j]["episodes"], rows[j]["rollout_success"])
+        if got != want:
+            raise SystemExit(f"round {j} collected again: (episodes, rollout_success) {got}, "
+                             f"recorded {want}; not resuming")
+        if data.add(j, episodes):
+            raise SystemExit(f"the cap dropped a round while rebuilding round {j}")
+        print(f"rebuilt round {j}: {got[0]} episodes, rollout_success {got[1]:.4g}", flush=True)
+    if len(data) != rows[k]["n"]:
+        raise SystemExit(f"rebuilt dataset has {len(data)} steps, recorded {rows[k]['n']}")
+    return data
+
+
+def _resume_check(out, k, args):
+    """Refuses a resume whose arguments differ from the run's (apart from
+    --rounds and --workers), or that does not start from its last round."""
+    saved = json.loads((out / "config.json").read_text())["args"]
+    now = {key: str(v) for key, v in vars(args).items()}
+    diff = {key: (saved[key], now[key]) for key in saved
+            if key not in ("rounds", "workers", "resume_from") and saved[key] != now.get(key)}
+    if diff:
+        raise SystemExit(f"--resume-from with different arguments (saved, given): {diff}")
+    if args.warm_noise_steps or args.warm_drivers:
+        raise SystemExit("--resume-from does not rebuild a mixed round 0")
+    done = [json.loads(line)["round"] for line in open(out / "rounds.jsonl")]
+    if done != list(range(k + 1)) or (out / f"ckpt_round{k + 1}.pt").exists():
+        raise SystemExit(f"{out} holds rounds {done}; --resume-from must be its last round")
+    if k >= args.rounds:
+        raise SystemExit(f"--rounds {args.rounds} leaves nothing after round {k}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
@@ -184,16 +240,24 @@ def main():
     ap.add_argument("--no-channels-last", action="store_true",
                     help="train in the default memory layout (slower; see dap.e2e_student.fit)")
     ap.add_argument("--device", default="mps" if th.backends.mps.is_available() else "cpu")
+    ap.add_argument("--resume-from", type=int, metavar="K",
+                    help="continue the run --name from its ckpt_round<K>.pt (its last round), "
+                         "the same arguments apart from --rounds and --workers")
     args = ap.parse_args()
 
     out = ROOT / "results" / "student" / args.name
-    if out.exists():
+    resume = args.resume_from is not None
+    if resume:
+        _resume_check(out, args.resume_from, args)
+    elif out.exists():
         raise SystemExit(f"{out} exists; pick another --name")
-    out.mkdir(parents=True)
+    else:
+        out.mkdir(parents=True)
     meta = dict(args={k: str(v) for k, v in vars(args).items()}, provenance=provenance(),
                 bank_sha256=_sha256(args.bank),
                 started=datetime.now().isoformat(timespec="seconds"))
-    (out / "config.json").write_text(json.dumps(meta, indent=2))
+    meta_file = out / (f"resume_round{args.resume_from}.json" if resume else "config.json")
+    meta_file.write_text(json.dumps(meta, indent=2))
     print(f"bank sha256 {meta['bank_sha256']}", flush=True)
 
     if args.aux_weight and args.arch == "gru":
@@ -204,9 +268,13 @@ def main():
     teacher_rows = _teacher_val(args.teacher)
     frozen = frozen_scenarios(ExperimentConfig(name="student_val", split="val").scenario, "val",
                               range(args.val_seeds), args.workers)
-    data = Dataset(args.cap)
-    net = None
-    for k in range(args.rounds + 1):
+    if resume:
+        data = rebuild_dataset(out, args.resume_from, args)
+        net = load_student(out / f"ckpt_round{args.resume_from}.pt").net
+        start = args.resume_from + 1
+    else:
+        data, net, start = Dataset(args.cap), None, 0
+    for k in range(start, args.rounds + 1):
         t0 = time.perf_counter()
         episodes = collect(args.warm_steps if k == 0 else args.round_steps, args.bank,
                            args.teacher, net, args.workers, seed=args.seed * 100 + k,

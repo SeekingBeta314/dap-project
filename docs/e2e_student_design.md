@@ -1170,7 +1170,230 @@ spatial):
   without spatial softmax, showed nothing by round 3), and which of
   changes 3–7 helps spatial softmax.
 
-## References (new here; others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
+#### Final comparison: plan, fixed before any evaluation seed was touched (2026-12-01)
+
+The user gave the go-ahead for one look per method at evaluation seeds,
+after every method is fixed. Everything below was written before the
+evaluation ran.
+
+**Configurations.** The changes are lettered as in the user's plan:
+(a) spatial softmax, (b) no shift, (c) Oliver's depth input,
+(d) GroupNorm + SiLU, (e) hold until the first frame with no-frame steps
+out of the loss, (f) E3, (g) E4. Each step of the chain drops changes
+from the one above it:
+
+| # | Method | Changes kept | Rounds | Selected | Val 0–99 | SHA-256 (first 16) |
+|---|---|---|---|---|---|---|
+| 1 | `dagger_c1` | (a)–(g) | 15 | `results/student/dagger_c1/ckpt_round13.pt` | 71 | `37df3c03e48de876` |
+| 2 | `dagger_c1_noE4` | (a)–(f) | 15 | `results/student/dagger_c1_noE4/ckpt_round15.pt` | 75 | `ba441ba717627075` |
+| 3 | `dagger_c1_noE4_noE3` | (a)–(e) | 15 | `results/student/dagger_c1_noE4_noE3/ckpt_round15.pt` | 70 | `115f3195e476cfbe` |
+| 4 | `dagger_c1_noE4_noE3_stack` | (b)–(e) | 15 | `results/student/dagger_c1_noE4_noE3_stack/ckpt_round13.pt` | 25 | `abe161aa15340504` |
+| 5 | `dagger_a1` | none | 15 | `results/student/dagger_a1/ckpt_round15.pt` | 33 | `fd4fea97453f6577` |
+| 6 | Oliver's published student | own method | n/a | `models/policies/student.pt` | n/a | `acc1952951026802` |
+
+- **Round selection.** Each run's round is the one with the highest
+  success on validation seeds 0–99, with ties broken by the lower mean
+  loss. This is the rule used for `dagger_c1`; it reproduces the earlier
+  picks of `dagger_c1` round 13 and `dagger_a1` round 15.
+- **Resumed runs.** Runs 2–4 stopped at round 10 and were resumed to
+  round 15 with `--resume-from 10`. The resume loads `ckpt_round10.pt`
+  and rebuilds the capped dataset by re-collecting the rounds the cap kept
+  (0, 8, 9, 10), with the same seeds and driver checkpoints. Every
+  re-collected round matched its recorded episode count and
+  `rollout_success` exactly. Fit already starts a fresh Adam each round,
+  so the resume differs from an uninterrupted run only in the unseeded
+  aux-mask draws.
+- **Full SHA-256 values** are written to the evaluation's `config.json`
+  when it starts.
+
+**Seeds.** Evaluation split, seeds 2000–2399 (400 seeds), from
+`trial_rngs`.
+- **Untouched before this run.** No row in `results/` (62 jsonl files,
+  169,116 rows, plus the CSV and JSON files) has an evaluation seed in
+  that range.
+- **Earlier uses of the evaluation split.** On every branch, the only
+  code that used it is the perception study, on seeds 1000–1171. That
+  includes Oliver's published student's first evaluation.
+- **Other 2000–2399 numbers.** The seeds 2000–2399 that appear elsewhere
+  belong to Oliver's training datasets and teacher bank. Those use the
+  training split (`train_rngs`), a different stream.
+- **Second look for Oliver's student.** This is its second evaluation,
+  on fresh seeds, with its method unchanged.
+
+**Run.** Every method runs once on the same frozen scenarios. The script
+refuses to write into an existing output folder. The command:
+
+```
+.venv/bin/python scripts/final_eval_e2e.py \
+  --method dagger_c1=results/student/dagger_c1/ckpt_round13.pt \
+  --method dagger_c1_noE4=results/student/dagger_c1_noE4/ckpt_round15.pt \
+  --method dagger_c1_noE4_noE3=results/student/dagger_c1_noE4_noE3/ckpt_round15.pt \
+  --method dagger_c1_noE4_noE3_stack=results/student/dagger_c1_noE4_noE3_stack/ckpt_round13.pt \
+  --method dagger_a1=results/student/dagger_a1/ckpt_round15.pt \
+  --published published_student=models/policies/student.pt
+```
+
+A dry run of this script on validation seeds 100–102 reproduced the
+stored check rows of `dagger_c1` and the published student exactly. The
+result will not be used to change any method.
+
+**Metrics.** These come from the simulator's ground truth, per method,
+on both validation seeds 100–299 (the checks) and evaluation seeds
+2000–2399:
+- success, contact without collision, collision and timeout, each with a
+  Wilson 95% interval;
+- mean loss (`dap.scoring.dap_loss`) with a 95% percentile-bootstrap
+  interval (10,000 resamples);
+- median rotation error at contact.
+
+**Tests.** There are five pre-specified paired comparisons: the chain
+steps 1→2, 2→3, 3→4 and 4→5, and `dagger_c1` against Oliver's student.
+Each gets two tests:
+- an exact McNemar test on success;
+- a two-sided paired bootstrap on loss (10,000 resamples over seeds).
+
+Each family of five p-values is Holm-corrected, at α = 0.05.
+`scripts/compare_final_e2e.py val|eval` prints all of these.
+
+**Caveats, to restate with the results.**
+- The chain is cumulative, not leave-one-out.
+- Step 4→5 bundles (b), (c), (d) and (e), so it cannot tell them apart.
+- There is one run per configuration, and weight initialisation is
+  unseeded. The spread between two runs with the same configuration is
+  unknown.
+- The round was chosen on seeds 0–99. Seeds 100–299 are a check, not an
+  evaluation.
+- Oliver's student has its own teacher and training data, so comparing
+  it with `dagger_c1` compares whole methods, not single changes.
+
+#### Final comparison: the checks on validation seeds 100–299
+
+This table was recorded before the evaluation ran. The rows for runs 2–4
+are new checks, from `results/student_check/<run>_ckpt_round<k>`; the
+other three reuse the existing checks.
+- **Success, contact, collision, timeout:** percentages with Wilson 95%
+  intervals.
+- **Contact:** contact without collision, whether or not it succeeded.
+- **Loss:** mean with a 95% bootstrap interval.
+- **Rotation error:** median at contact.
+
+| Method | Success | Contact | Collision | Timeout | Loss | Rot err |
+|---|---|---|---|---|---|---|
+| 1 `dagger_c1` | 72.0 [65.4, 77.8] | 77.0 [70.7, 82.3] | 10.0 [6.6, 14.9] | 13.0 [9.0, 18.4] | 4.86 [4.06, 5.71] | 4.0° |
+| 2 `dagger_c1_noE4` | 71.5 [64.9, 77.3] | 79.0 [72.8, 84.1] | 9.0 [5.8, 13.8] | 12.0 [8.2, 17.2] | 4.66 [3.87, 5.51] | 4.6° |
+| 3 `dagger_c1_noE4_noE3` | 74.0 [67.5, 79.6] | 81.5 [75.5, 86.3] | 14.0 [9.9, 19.5] | 4.5 [2.4, 8.3] | 5.14 [4.26, 6.07] | 4.8° |
+| 4 `dagger_c1_noE4_noE3_stack` | 25.0 [19.5, 31.4] | 51.0 [44.1, 57.8] | 34.5 [28.3, 41.3] | 14.5 [10.3, 20.0] | 11.41 [10.47, 12.35] | 15.4° |
+| 5 `dagger_a1` | 37.0 [30.6, 43.9] | 64.0 [57.1, 70.3] | 23.5 [18.2, 29.8] | 12.5 [8.6, 17.8] | 9.27 [8.35, 10.22] | 12.2° |
+| 6 Oliver's student | 67.0 [60.2, 73.1] | 81.5 [75.5, 86.3] | 15.5 [11.1, 21.2] | 3.0 [1.4, 6.4] | 6.00 [5.14, 6.95] | 7.3° |
+
+The paired comparisons below are first minus second. Holm correction is
+across the five comparisons, separately for success and for loss.
+
+| Comparison | Only first / only second | Success diff | McNemar p (Holm) | Loss diff [95%] | Bootstrap p (Holm) |
+|---|---|---|---|---|---|
+| 1 vs 2 (E4) | 19 / 18 | +0.5 pts | 1 (1) | +0.20 [−0.48, +0.87] | 0.56 (0.56) |
+| 2 vs 3 (E3) | 13 / 18 | −2.5 pts | 0.47 (0.95) | −0.48 [−1.18, +0.22] | 0.18 (0.36) |
+| 3 vs 4 (spatial softmax) | 99 / 1 | +49.0 pts | 1.6e-28 (8e-28) | −6.27 [−7.27, −5.27] | 0.0002 (0.001) |
+| 4 vs 5 ((b)–(e) bundled) | 16 / 40 | −12.0 pts | 0.0018 (0.0074) | +2.15 [+1.08, +3.19] | 0.0002 (0.001) |
+| 1 vs 6 (Oliver's) | 27 / 17 | +5.0 pts | 0.17 (0.52) | −1.14 [−1.96, −0.32] | 0.0078 (0.023) |
+
+- **Spatial softmax is the one resolved gain in the chain.** It is worth
+  49 points on this check, with 99 seeds won against 1 lost.
+- **E3 and E4 do not show at the final round.** Both differences are
+  within 3 points and unresolved.
+- **Step 4 → 5 goes the other way.** With (b)–(e) and without spatial
+  softmax, success is 12 points below `dagger_a1`'s, after Holm
+  correction. On the stack, (b)–(e) together hurt on this check, or
+  `dagger_a1`'s round 15 is a lucky pick. With one run per configuration,
+  these cannot be told apart.
+- **`dagger_c1` against Oliver's student:** the success difference is
+  not resolved. The lower loss is, after Holm (p = 0.023).
+
+#### Final comparison: evaluation seeds 2000–2399 (one look, 2026-12-01)
+
+The run followed the plan above exactly.
+- **Run:** `results/final_eval/e2e_2000_2399/`, started 22:29:33.
+- **Trials:** 2,400 (400 seeds × 6 methods), with no error outcomes.
+- **Checkpoints:** the SHA-256 values in `config.json` are the ones fixed
+  above.
+- **Oliver's student:** this is its second evaluation, on fresh seeds,
+  with its method unchanged.
+- **No changes from this result:** no method was changed because of it,
+  and none will be.
+
+The table uses the same columns as the 100–299 table.
+
+| Method | Success | Contact | Collision | Timeout | Loss | Rot err |
+|---|---|---|---|---|---|---|
+| 1 `dagger_c1` | 70.5 [65.9, 74.8] | 76.8 [72.4, 80.6] | 9.5 [7.0, 12.8] | 13.8 [10.7, 17.5] | 4.90 [4.33, 5.50] | 4.3° |
+| 2 `dagger_c1_noE4` | 71.2 [66.6, 75.5] | 76.0 [71.6, 79.9] | 10.0 [7.4, 13.3] | 14.0 [10.9, 17.7] | 4.90 [4.31, 5.51] | 4.8° |
+| 3 `dagger_c1_noE4_noE3` | 72.5 [67.9, 76.6] | 81.2 [77.1, 84.8] | 9.2 [6.8, 12.5] | 9.5 [7.0, 12.8] | 4.76 [4.21, 5.33] | 5.6° |
+| 4 `dagger_c1_noE4_noE3_stack` | 28.0 [23.8, 32.6] | 50.5 [45.6, 55.4] | 30.5 [26.2, 35.2] | 19.0 [15.5, 23.1] | 10.74 [10.07, 11.42] | 13.6° |
+| 5 `dagger_a1` | 33.0 [28.6, 37.8] | 50.5 [45.6, 55.4] | 28.2 [24.1, 32.9] | 21.2 [17.5, 25.5] | 10.13 [9.44, 10.82] | 11.9° |
+| 6 Oliver's student | 70.8 [66.1, 75.0] | 81.2 [77.1, 84.8] | 13.5 [10.5, 17.2] | 5.2 [3.5, 7.9] | 5.55 [4.94, 6.19] | 6.9° |
+
+| Comparison | Only first / only second | Success diff | McNemar p (Holm) | Loss diff [95%] | Bootstrap p (Holm) |
+|---|---|---|---|---|---|
+| 1 vs 2 (E4) | 44 / 47 | −0.8 pts | 0.83 (1) | −0.00 [−0.55, +0.53] | 1 (1) |
+| 2 vs 3 (E3) | 36 / 41 | −1.2 pts | 0.65 (1) | +0.14 [−0.39, +0.66] | 0.61 (1) |
+| 3 vs 4 (spatial softmax) | 183 / 5 | +44.5 pts | 9.7e-48 (4.9e-47) | −5.98 [−6.67, −5.28] | 0.0002 (0.001) |
+| 4 vs 5 ((b)–(e) bundled) | 47 / 67 | −5.0 pts | 0.075 (0.30) | +0.61 [−0.10, +1.33] | 0.099 (0.30) |
+| 1 vs 6 (Oliver's) | 42 / 43 | −0.2 pts | 1 (1) | −0.65 [−1.27, −0.03] | 0.039 (0.16) |
+
+**What the evaluation shows.**
+- **Spatial softmax is the change that matters.** It is worth 44.5
+  points, with 183 seeds won against 5 lost, and it cuts the loss by
+  6.0. This replicates the check.
+- **E3 and E4 add nothing measurable to the final student.** Both
+  differences are within 1.2 points, and the intervals on loss sit
+  around zero. Their effect seen earlier was on how fast training
+  climbs (rounds 1–6), not on where it ends.
+- **The check's step 4 → 5 result did not replicate.** On the check,
+  the stack with (b)–(e) was 12 points below `dagger_a1`, resolved. Here
+  it is 5 points below and unresolved (Holm p = 0.30). The check's gap
+  was partly noise or round-selection luck. Without spatial softmax,
+  (b)–(e) are indistinguishable from the original stack.
+- **`dagger_c1` and Oliver's student tie on success:** 70.5% against
+  70.8%, with 42 seeds won and 43 lost. `dagger_c1`'s loss is 0.65
+  lower (uncorrected p = 0.039), but that does not survive Holm
+  (p = 0.16). The check's resolved loss advantage did not replicate at
+  the corrected level.
+- **The two fail differently.** This is descriptive and was not
+  pre-specified, so it is not a test. `dagger_c1` times out more (13.8%
+  against 5.2%) and collides less (9.5% against 13.5%). Its median
+  rotation error at contact is lower (4.3° against 6.9°).
+- **The check held up.** Each method's evaluation success is within 4
+  points of its 100–299 check.
+- **Oliver's student across its runs** (all on the nominal preset):
+
+  | Run | Seeds | n | Success |
+  |---|---|---|---|
+  | This check | validation 100–299 | 200 | 67.0% |
+  | This evaluation | evaluation 2000–2399 | 400 | 70.8% |
+  | First evaluation | evaluation 1000–1171 | 172 | 66.3% (114/172) |
+
+  The first evaluation's figure is from
+  `docs/perception_results/rates.csv`.
+
+**Caveats.**
+- The chain is cumulative, not leave-one-out. Each step measures a
+  change given the changes still in place. Spatial softmax's 44.5 points
+  are measured with (b)–(e) present, and E3's and E4's null results are
+  measured with spatial softmax present.
+- Step 4 → 5 bundles (b), (c), (d) and (e), so it cannot tell them
+  apart. Section 7i's earlier `dagger_e2a` probe suggests they speed up
+  spatial softmax's early rounds. That was never tested at the final
+  round.
+- There is one run per configuration, and weight initialisation is
+  unseeded. A null result between two configurations does not rule out a
+  difference smaller than the spread between seeds of the same
+  configuration, which is unknown.
+- Rounds were chosen on seeds 0–99. The checks on 100–299 are not
+  evaluations. This table is the only evaluation of runs 1–5, and the
+  second of Oliver's student.
+- Oliver's student has its own teacher and training data, so 1 vs 6
+  compares whole methods.
+ others in `docs/phase2_plan.md` and `docs/teacher_design.md`)
 
 - Chen, Zhou, Koltun, Krähenbühl. Learning by cheating. CoRL 2019, arXiv:1912.12294; code dotchen/LearningByCheating, release-0.9.6.
 - Agarwal, Kumar, Malik, Pathak. Legged locomotion in challenging terrains using egocentric vision. CoRL 2022, arXiv:2211.07638.

@@ -3,7 +3,10 @@ stored once per episode, the capped dataset, the refit, collection with the
 teacher's labels, and scoring through dap.policy_eval. Nothing here checks
 that the student learns the task."""
 
+import json
+
 import numpy as np
+import pytest
 import torch as th
 
 from dap.bank import build_bank, save_bank
@@ -433,6 +436,65 @@ def _fake_episode(n, H=8, W=10, seed=0):
                 act=rng.uniform(-1, 1, (n, 7)).astype(np.float32),
                 drove=np.zeros((n, 7), np.float32), palm_px=rng.integers(0, 60, n),
                 success=True, outcome="contact")
+
+
+def test_resume_rebuilds_the_capped_dataset_and_checks_each_round(tmp_path):
+    import argparse
+
+    import scripts.train_e2e_student as T
+
+    steps = {0: 50, 1: 30, 2: 30, 3: 30}  # per round; a cap of 100 keeps rounds 0 and 3
+
+    def episodes(j):  # what round j collects: two episodes, one failing in odd rounds
+        a, b = _fake_episode(steps[j] - 10, seed=j), _fake_episode(10, seed=10 + j)
+        b["success"] = j % 2 == 0
+        return [a, b]
+
+    rows, data = [], Dataset(cap=100)
+    for j in steps:  # rounds.jsonl as the training loop writes it
+        eps = episodes(j)
+        rows.append(dict(round=j, episodes=len(eps),
+                         rollout_success=float(np.mean([e["success"] for e in eps])),
+                         dropped_rounds=data.add(j, eps), n=len(data)))
+    (tmp_path / "rounds.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert T.kept_rounds(rows, 2) == [0, 2] and T.kept_rounds(rows, 3) == [0, 3]
+
+    calls = []
+
+    def fake_collect(n, bank, teacher, net, workers, seed, palm_label):
+        calls.append((n, net, seed))
+        return episodes(seed - 300)
+
+    class _Loaded:
+        def __init__(self, path):
+            self.net = path.name
+
+    args = argparse.Namespace(cap=100, warm_steps=500, round_steps=300, bank="b", teacher="t",
+                              workers=8, seed=3, no_palm_label=True)
+    rebuilt = T.rebuild_dataset(tmp_path, 3, args, fake_collect, _Loaded)
+    # Only the kept rounds, each with its own seed and driver (round 0: the teacher).
+    assert calls == [(500, None, 300), (300, "ckpt_round2.pt", 303)]
+    assert [b["round"] for b in rebuilt.blocks] == [0, 3] and len(rebuilt) == rows[3]["n"]
+    for a, b in zip(rebuilt.blocks, data.blocks):
+        assert np.array_equal(a["act"], b["act"]) and np.array_equal(a["frames"], b["frames"])
+    # A round that comes back different stops the resume.
+    rows[3]["rollout_success"] = 0.25
+    (tmp_path / "rounds.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(SystemExit, match="round 3 collected again"):
+        T.rebuild_dataset(tmp_path, 3, args, fake_collect, _Loaded)
+
+    # The resume check: same arguments apart from --rounds/--workers, from the last round.
+    saved = dict(vars(args), rounds=3, warm_noise_steps=0, warm_drivers=[])
+    (tmp_path / "config.json").write_text(json.dumps(dict(args={k: str(v) for k, v in
+                                                               saved.items()})))
+    T._resume_check(tmp_path, 3, argparse.Namespace(**dict(saved, rounds=15, workers=4,
+                                                         resume_from=3)))
+    with pytest.raises(SystemExit, match="different arguments"):
+        T._resume_check(tmp_path, 3, argparse.Namespace(**dict(saved, rounds=15, cap=99)))
+    with pytest.raises(SystemExit, match="last round"):
+        T._resume_check(tmp_path, 2, argparse.Namespace(**dict(saved, rounds=15)))
+    with pytest.raises(SystemExit, match="nothing after"):
+        T._resume_check(tmp_path, 3, argparse.Namespace(**saved))
 
 
 def test_dataset_caps_by_dropping_the_oldest_student_round():
